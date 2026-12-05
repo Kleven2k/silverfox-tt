@@ -574,8 +574,21 @@ Four things happened in this phase.
    workflows, test/Makefile, config.json (renamed PDN/IO variables),
    requirements.txt (cocotb 2.1.0) and the devcontainer with the current
    template, by cloning it and diffing file by file. The clock is now chosen
-   from 60/40/30/24 MHz; the next GDS run tries 60 MHz (16.667 ns), with
-   40 MHz as the fallback.
+   from 60/40/30/24 MHz.
+
+   Decision: 60 MHz. A GDS run on 8x4 with a 16.667 ns constraint passed
+   with 0 setup and 0 hold violations, but only +0.99 ns of setup slack in
+   the slow corner (1.08 V, 125 C); +6.8 ns typical. To close it the tools
+   swapped in faster cells (mux2/mux4 went from 37 to 899), giving 8937
+   cells and 11.7 % utilisation of 8x4. The worst path now runs from the
+   host address through the shared read port (prog_addr, the hold mux, the
+   64:1 memory mux, the decoder) into the CPU. The SPI wrapper keeps that
+   path, so the slack must be checked after every GDS run. Fallbacks, in
+   order: register or relax the host read path (the CPU never uses the host
+   address while running), or drop to 40 MHz. Why 60 MHz: it is the
+   highest clock the demo board offers, and more cycles per protocol bit
+   help everything (520 cycles per bit at 115200 baud, 40 per bit for
+   low-speed USB); SCLK can then go up to 3.75 MHz.
 
 4. A host data path. Without one, a program could only send bytes built
    into it, and the host could only read registers. Added two commands to

@@ -4,8 +4,8 @@
 **Status:** Draft / living specification  
 **Host transport:** 4-wire SPI slave  
 **SPI mode:** Mode 0 (`CPOL=0`, `CPHA=0`)  
-**System clock:** an integer divisor of the demo board's 120 MHz (60, 40, 30, 24 MHz ...), set by post-layout STA  
-**Maximum SCLK:** f_clk / 16 (for example 2.5 MHz at 40 MHz)  
+**System clock:** 60 MHz (the demo board's 120 MHz divided by 2); 40 MHz is the fallback  
+**Maximum SCLK:** f_clk / 16 (3.75 MHz at 60 MHz)  
 **Program memory:** 64 × 16-bit instructions
 
 ---
@@ -78,13 +78,16 @@ Timing requirements, in main-clock periods:
 This gives a maximum `SCLK` of `f_clk / 16`:
 
 ```text
-system clock 25 MHz  ->  SCLK <= 1 MHz, 50% duty cycle (provisional)
+system clock 60 MHz  ->  SCLK <= 3.75 MHz, 50% duty cycle
+system clock 40 MHz  ->  SCLK <= 2.5 MHz   (fallback)
 ```
 
-The system clock target (25 MHz) is itself provisional and is set by
-static timing analysis of the implemented design. If STA lowers it, the
-SCLK limit falls with it. The host must also meet MOSI setup/hold timing
-around the rising `SCLK` edge.
+The system clock is 60 MHz, the highest the demo board offers (its clock
+is 120 MHz divided by an integer). The design meets timing at 60 MHz with
+about 1 ns of setup slack in the slow corner, so every GDS run must be
+checked; if a later change breaks it, the clock falls back to 40 MHz and
+the SCLK limit falls with it. The host must also meet MOSI setup/hold
+timing around the rising `SCLK` edge.
 
 These are design limits to verify in simulation and timing analysis, not
 measured silicon capabilities.
