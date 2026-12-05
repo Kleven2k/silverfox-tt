@@ -14,6 +14,10 @@ module I = struct
        Clears architectural state but preserves program memory. *)
     ; cpu_reset : 'a 
 
+    (* Host-controlled level. 
+       While high, execution is paused without modifying program memory. *)
+    ; hold : 'a
+
     (* Already synchronized protocol inputs. *)
     ; ui_in : 'a [@bits Isa.Arch.data_width]
     ; uio_in : 'a [@bits Isa.Arch.data_width]
@@ -29,6 +33,8 @@ end
 module O = struct 
   type 'a t =
     { pc : 'a [@bits Isa.Arch.pc_width]
+
+    ; prog_read_data : 'a [@bits Isa.Arch.instruction_width]
 
     ; x : 'a [@bits Isa.Arch.data_width]
     ; y : 'a [@bits Isa.Arch.data_width]
@@ -129,6 +135,13 @@ let create scope (i : _ I.t) =
 
   (* --- Program memory --- *)
 
+  let read_addr = 
+    mux2
+      i.hold 
+      i.prog_addr
+      pc
+  in
+
   let program_memory =
     Program_memory.create 
       scope 
@@ -140,7 +153,7 @@ let create scope (i : _ I.t) =
          Only global reset clears program memory. *)
       ; reset = i.reset 
 
-      ; read_addr = pc
+      ; read_addr
 
       ; write_enable = i.prog_we
       ; write_addr = i.prog_addr
@@ -263,10 +276,12 @@ let create scope (i : _ I.t) =
   (* A DELAY in progress: count down instead of fetching. *)
   let delaying = delay_remaining <>:. 0 in
 
-  let can_fetch = ~:(i.prog_we) &: is_running &: ~:delaying in
+  let paused = i.prog_we |: i.hold in
 
-  (* One countdown step. prog_we pauses the countdown too. *)
-  let delay_tick = ~:(i.prog_we) &: is_running &: delaying in
+  let can_fetch = ~:paused &: is_running &: ~:delaying in
+
+  (* One countdown step. prog_we and hold pause the countdown too. *)
+  let delay_tick = ~:paused &: is_running &: delaying in
 
   (* A legal fetched instruction may execute. *)
   let execute = can_fetch &: ~:(decoded.illegal) in
@@ -582,6 +597,7 @@ let create scope (i : _ I.t) =
   (* --- Outputs --- *)
 
   { O.pc = pc
+  ; prog_read_data = program_memory.instruction
   ; x
   ; y
   ; c

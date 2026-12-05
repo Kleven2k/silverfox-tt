@@ -31,6 +31,7 @@ let cycle_n sim n =
 let reset_dut sim (inputs : _ Cpu.I.t) =
   inputs.reset := Bits.vdd;
   inputs.cpu_reset := Bits.gnd;
+  inputs.hold := Bits.gnd;
   inputs.prog_we := Bits.gnd;
 
   Cyclesim.cycle sim;
@@ -41,6 +42,7 @@ let reset_dut sim (inputs : _ Cpu.I.t) =
 let cpu_restart sim (inputs : _ Cpu.I.t) =
   inputs.reset := Bits.gnd;
   inputs.cpu_reset := Bits.vdd;
+  inputs.hold := Bits.gnd;
   inputs.prog_we := Bits.gnd;
 
   Cyclesim.cycle sim;
@@ -97,9 +99,16 @@ let hold_prog_we sim (inputs : _ Cpu.I.t) n =
   inputs.prog_we := Bits.gnd
 ;; 
 
+let hold_cpu sim (inputs : _ Cpu.I.t) n =
+  inputs.hold := Bits.vdd;
+  cycle_n sim n;
+  inputs.hold := Bits.gnd
+;;
+
 (* --- Execution helpers --- *)
 
 let run_cycles sim (inputs : _ Cpu.I.t) n =
+  inputs.hold := Bits.gnd;
   inputs.prog_we := Bits.gnd;
   cycle_n sim n
 ;;

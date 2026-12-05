@@ -134,6 +134,7 @@ let run_exn ?(inputs = fun _cycle -> Model.Inputs.zero) ~cycles (program : Model
 
   rtl_inputs.reset := Bits.gnd;
   rtl_inputs.cpu_reset := Bits.gnd;
+  rtl_inputs.hold := Bits.gnd;
   rtl_inputs.prog_we := Bits.gnd;
 
   (* Global reset clears both CPU and PMEM. *)
