@@ -1,46 +1,33 @@
 # SPDX-FileCopyrightText: © 2026 Fredrik
 # SPDX-License-Identifier: Apache-2.0
 
-# project.v now generates Host_bridge (hardcaml/src/host_bridge.ml), the
-# pin-driven host loader wrapping Programmable_core -- no protocol program
-# is baked into silicon anymore. These tests replace the old fixed-UART
-# tests (which asserted TX/RX behavior that no longer exists at reset) with
-# the load-a-program-through-pins-and-read-it-back scenario the
-# competition brief actually requires. A protocol program (e.g. UART RX,
-# via Silverfox_programs.Uart.rx_program) is now something loaded at
-# runtime through this byte protocol, not something fixed in the RTL --
-# see docs/host-interface.md and test_host_bridge/ for the isolated
-# Hardcaml-level and RTL-level development history of this interface.
+# Temporary tests for the interim top level (hardcaml/lib/rtl/top.ml): the
+# Silverfox CPU behind a simple serial loader on ui[4..6]. They check that
+# the design comes out of reset quietly and that a program loaded through
+# the pins actually runs, in RTL and in the gate-level netlist. They will be
+# replaced by SPI tests when the real host interface (docs/host-interface.md)
+# replaces the temporary loader.
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, ReadOnly, NextTimeStep
+from cocotb.triggers import ClockCycles
 
-# Command / State_sel constants, matching hardcaml/src/host_bridge.ml
-CMD_HALT = 0x01
-CMD_RESTART = 0x02
-CMD_WRITE_INSTR = 0x10
-CMD_READ_INSTR = 0x11
-CMD_READ_STATE = 0x20
+# Temporary loader pins (ui_in bits), the same pins the SPI interface uses.
+COMMIT = 4  # rising edge commits the frame        (later: CS_N)
+SHIFT = 5   # while high, one bit shifts per clock (later: SCLK)
+DATA = 6    # the bit to shift in                  (later: MOSI)
 
-SEL_PC = 0
-SEL_X = 1
-SEL_Y = 2
-SEL_TX = 3
+# uo[1] is the loader's serial output, not a CPU pin: mask it out when
+# checking what the CPU drives.
+CPU_UO_MASK = 0xFF & ~(1 << 1)
 
-# ISA opcode/reg encodings, matching hardcaml/src/isa.ml
-OP_SET = 0b000
-OP_HALT = 0b111
+# SET UO_OUT, WRITE, 0xA5: opcode 000, arg1 101 (UO_OUT), operation 00, value.
+SET_UO_OUT_A5 = (0b101 << 10) | 0xA5  # 0x14A5
 
 
-def encode(opcode, arg1, arg2):
-    return ((opcode & 0x7) << 13) | ((arg1 & 0x7) << 10) | (arg2 & 0x3FF)
-
-
-REG_X = 0b010
-REG_Y = 0b100
-REG_TX = 0b000
-HALT_INSTR = encode(OP_HALT, 0, 0)
+def frame(*, hold, write, address=0, data=0):
+    """24-bit loader frame: [23] hold, [22] write, [21:16] address, [15:0] data."""
+    return (hold << 23) | (write << 22) | ((address & 0x3F) << 16) | (data & 0xFFFF)
 
 
 async def start_clock(dut):
@@ -48,143 +35,57 @@ async def start_clock(dut):
 
 
 async def reset(dut):
-    dut._log.info("Reset")
     dut.ena.value = 1
-    dut.ui_in.value = 1  # RX idles high; BYTE_STROBE (bit 1) idles low
+    dut.ui_in.value = 0
     dut.uio_in.value = 0
     dut.rst_n.value = 0
     await ClockCycles(dut.clk, 10)
     dut.rst_n.value = 1
-    await ClockCycles(dut.clk, 2)
+    await ClockCycles(dut.clk, 5)
 
 
-def set_byte_strobe(dut, strobe, rx=1):
-    dut.ui_in.value = (rx & 1) | ((strobe & 1) << 1)
-
-
-async def send_byte(dut, byte):
-    """Presents one byte on uio_in and pulses BYTE_STROBE (ui_in[1]) for
-    one cycle, exactly mirroring what a real host would do driving pins.
-
-    Icarus resolves ClockCycles in Verilog's "active" region, before that
-    edge's nonblocking (<=) assignments have settled -- so a value read
-    immediately after ClockCycles is one cycle stale (this differs from
-    Hardcaml's Cyclesim.cycle, which settles before returning; see
-    cocotb/cocotb discussion #3877). Awaiting ReadOnly() after the edge
-    moves us past that settle point before returning to the caller, so
-    every value this coroutine hands back is this edge's real result.
-    ReadOnly forbids writes for the rest of this timestep, so dropping
-    the strobe is deferred to NextTimeStep rather than done immediately. """
-    dut.uio_in.value = byte & 0xFF
-    set_byte_strobe(dut, 1)
+async def send_frame(dut, value):
+    """Shift a frame in MSB first (one bit per clock), then commit it."""
+    for i in range(23, -1, -1):
+        bit = (value >> i) & 1
+        dut.ui_in.value = (1 << SHIFT) | (bit << DATA)
+        await ClockCycles(dut.clk, 1)
+    dut.ui_in.value = 0
+    await ClockCycles(dut.clk, 4)
+    dut.ui_in.value = 1 << COMMIT
     await ClockCycles(dut.clk, 1)
-    await ReadOnly()
-    await NextTimeStep()
-    set_byte_strobe(dut, 0)
-
-
-async def read_response(dut):
-    """byte_index has already advanced to 4 by the end of the committing
-    byte's strobe cycle, so the high response byte is on uio_out
-    immediately -- see hardcaml/test/host_bridge_test.ml for the same
-    reasoning against the Hardcaml-level model."""
-    assert int(dut.uio_oe.value) == 0xFF, "uio_oe should drive during response byte 4"
-    hi = int(dut.uio_out.value)
-    await send_byte(dut, 0)
-    assert int(dut.uio_oe.value) == 0xFF, "uio_oe should drive during response byte 5"
-    lo = int(dut.uio_out.value)
-    await send_byte(dut, 0)
-    return (hi << 8) | lo
-
-
-async def send_command(dut, command, address, data=0):
-    await send_byte(dut, command)
-    await send_byte(dut, address)
-    await send_byte(dut, (data >> 8) & 0xFF)
-    await send_byte(dut, data & 0xFF)
-
-
-async def write_instr(dut, address, data):
-    await send_command(dut, CMD_WRITE_INSTR, address, data)
-    await read_response(dut)
-
-
-async def read_instr(dut, address):
-    await send_command(dut, CMD_READ_INSTR, address)
-    return await read_response(dut)
-
-
-async def read_state(dut, selector):
-    await send_command(dut, CMD_READ_STATE, selector)
-    return await read_response(dut)
-
-
-async def restart(dut):
-    await send_command(dut, CMD_RESTART, 0)
-    await read_response(dut)
+    dut.ui_in.value = 0
+    # Inputs pass a 2-flop synchronizer and prog_we is registered: let it land.
+    await ClockCycles(dut.clk, 6)
 
 
 @cocotb.test()
-async def test_uio_releases_bus_outside_response_bytes(dut):
-    """uio must stay an input (uio_oe == 0) while the host is driving
-    command/address/data bytes, only switching to output for the two
-    response bytes -- this is what lets a real host share the bus without
-    contention, and is exactly the framing invariant host_bridge_test.ml
-    checks at the Hardcaml level."""
+async def test_reset_drives_nothing(dut):
+    """After reset the CPU is held: no outputs set, no bidirectional pin driven."""
     await start_clock(dut)
     await reset(dut)
+    await ClockCycles(dut.clk, 20)
 
-    dut.uio_in.value = CMD_READ_STATE
-    set_byte_strobe(dut, 1)
-    await ClockCycles(dut.clk, 1)
-    await ReadOnly()
-    assert int(dut.uio_oe.value) == 0
-    await NextTimeStep()
-    set_byte_strobe(dut, 0)
-
-    dut.uio_in.value = SEL_PC
-    set_byte_strobe(dut, 1)
-    await ClockCycles(dut.clk, 1)
-    await ReadOnly()
-    assert int(dut.uio_oe.value) == 0
-    await NextTimeStep()
-    set_byte_strobe(dut, 0)
+    assert int(dut.uo_out.value) == 0, f"uo_out should be 0 after reset, got {int(dut.uo_out.value):#04x}"
+    assert int(dut.uio_oe.value) == 0, f"uio_oe should be 0 after reset, got {int(dut.uio_oe.value):#04x}"
 
 
 @cocotb.test()
-async def test_load_program_restart_and_read_state_back(dut):
-    """Loads a small program through real pins via WRITE_INSTR, reads it
-    back via READ_INSTR to confirm no RTL/toolchain gap silently drops
-    writes, restarts it, and reads PC/X/Y/TX back via READ_STATE -- the
-    same end-to-end scenario host_bridge_test.ml proves in Hardcaml, now
-    against the actual generated Verilog under Icarus. This is the
-    end-to-end proof the competition brief asks for: reprogramming the
-    chip through pins with no RTL regeneration in between."""
+async def test_loaded_program_runs(dut):
+    """Load SET UO_OUT, 0xA5 at address 0 (address 1 is HALT from reset),
+    restart, and check that the CPU drives 0xA5 on uo_out."""
     await start_clock(dut)
     await reset(dut)
 
-    program = [
-        encode(OP_SET, REG_X, 42),
-        encode(OP_SET, REG_Y, 7),
-        encode(OP_SET, REG_TX, 0),
-        HALT_INSTR,
-    ]
+    # Held after reset, so the write lands without the CPU running.
+    await send_frame(dut, frame(hold=1, write=1, address=0, data=SET_UO_OUT_A5))
+    await ClockCycles(dut.clk, 10)
+    assert int(dut.uo_out.value) & CPU_UO_MASK == 0, "the CPU must not run while held"
 
-    for address, data in enumerate(program):
-        await write_instr(dut, address, data)
+    # hold = 0, write = 0: restart the CPU and release hold.
+    await send_frame(dut, frame(hold=0, write=0))
+    await ClockCycles(dut.clk, 10)
 
-    for address, data in enumerate(program):
-        readback = await read_instr(dut, address)
-        assert readback == data, f"address {address}: expected {data:#06x}, got {readback:#06x}"
-
-    await restart(dut)
-
-    pc = await read_state(dut, SEL_PC)
-    x = await read_state(dut, SEL_X)
-    y = await read_state(dut, SEL_Y)
-    tx = await read_state(dut, SEL_TX)
-
-    assert pc == 3, f"expected PC halted at address 3, got {pc}"
-    assert x == 42, f"expected X == 42, got {x}"
-    assert y == 7, f"expected Y == 7, got {y}"
-    assert tx == 0, f"expected TX == 0, got {tx}"
+    uo = int(dut.uo_out.value) & CPU_UO_MASK
+    assert uo == 0xA5 & CPU_UO_MASK, f"expected CPU uo_out 0xA5 (bit 1 masked), got {uo:#04x}"
+    assert int(dut.uio_oe.value) == 0, "the program does not drive uio"
