@@ -829,7 +829,10 @@ NOP:   PC <- PC + 1
 ```
 
 After HALT, the core stays halted until reset or until the host restarts
-it. `NOP` takes 1 cycle.
+or resumes it. `RESUME` continues at the instruction after the HALT, with
+all other state kept, so a program can use HALT to yield to the host and
+exchange data (see host-interface.md, sections 5.4 and 8.2). An illegal
+instruction is not resumed. `NOP` takes 1 cycle.
 
 HALT is deliberately sub-op `000`, so the full word is `0xE000`. Program
 memory resets to `0xE000` in every word (see section 2), so an empty or
@@ -925,7 +928,6 @@ Not decided yet; to be resolved before declaring the ISA stable:
   must be documented and accounted for when comparing the RTL with the
   model.
 - On which cycle a registered output becomes visible on the pin.
-- The host data path: how the host passes bytes into and out of the core.
 - Assembly syntax details, such as the names of the SET operations.
 
 ## 10. Version history

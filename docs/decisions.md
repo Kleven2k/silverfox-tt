@@ -542,3 +542,66 @@ from my notes.
 
 Next: the hold input and shared read address in cpu.ml, then the SPI
 wrapper.
+
+## 05-12-2026 - The new core through GDS; 8x4, template sync and a host data path
+Four things happened in this phase.
+
+1. The green GDS runs had been building the old design. The Verilog
+   generator was disabled on this branch, so src/project.v was still the
+   Host_bridge design from main, and every GDS run since October passed on
+   that. The cell count gave it away: 578 flip-flops, which fits the old
+   32-word memory, not the new 64-word one. Fix: hold input and shared read
+   port in cpu.ml (verified with directed tests and nine mutations), a
+   temporary top level (lib/rtl/top.ml) with a simple serial loader on the
+   future SPI pins, the generator rewritten to emit it, and temporary cocotb
+   tests that load a program through the pins and check that it runs.
+   Lesson: green CI only means the design that CI built passes. Check that
+   it is the design you think it is (here: the flip-flop count).
+
+2. First numbers for the new core (6x4, 25 MHz constraint): 1180
+   flip-flops (the memory survived synthesis), 7661 cells, 12.7 %
+   utilisation, precheck clean, and the gate-level tests pass. Setup slack
+   in the slow corner was 22.0 ns of 40 ns, a path of about 18.3 ns, so
+   about 54 MHz before the tools have any reason to optimise. The worst
+   path starts in the temporary loader (its write bit, fanning out to the
+   memory), not in the CPU's fetch path. Area and timing, the biggest risk
+   on the list, are not a problem.
+
+3. The competition announcement was updated: 8x4 tiles (about 32,000
+   cells), the template's main branch targets CMOS5L with the ttihp27a
+   action, and the demo board makes its clock by integer division of
+   120 MHz, so 25 MHz is not available. Switched to 8x4 and synced the
+   workflows, test/Makefile, config.json (renamed PDN/IO variables),
+   requirements.txt (cocotb 2.1.0) and the devcontainer with the current
+   template, by cloning it and diffing file by file. The clock is now chosen
+   from 60/40/30/24 MHz; the next GDS run tries 60 MHz (16.667 ns), with
+   40 MHz as the fallback.
+
+4. A host data path. Without one, a program could only send bytes built
+   into it, and the host could only read registers. Added two commands to
+   host-interface.md: WRITE_STATE (write X, Y, C or a GPIO register while
+   held) and RESUME (release hold without resetting the CPU). After a HALT
+   instruction, RESUME continues at PC + 1, so HALT becomes "yield to the
+   host": the program sends or receives one byte, halts, the host exchanges
+   the next byte, and resumes it. An illegal-instruction trap is a fault and
+   is not resumed. This costs a few multiplexers and a resume input to the
+   CPU, instead of a mailbox; a mailbox or FIFO stays a future extension,
+   needed only for receivers that cannot pause the sender.
+
+Also noted from the announcement: the judges favour designs that make the
+most of the area, and running protocols concurrently is a plus. The new
+core uses under a quarter of the 8x4 cell budget, so several cores sharing
+the pins is the main candidate for using it; to be decided after the SPI
+wrapper.
+
+AI use in this phase: I wrote the hold tests and ran every mutation check,
+and chose 8x4, the template sync and the host data path from options Claude
+set out. Claude found that the GDS runs were building the old design,
+wrote the temporary top level's fixes, the generator and the temporary
+cocotb tests (checking the test sequence against the Hardcaml top level
+first), read the timing numbers from the GDS logs, compared the updated
+announcement with the project, proposed WRITE_STATE and RESUME, and wrote
+the spec changes and this entry.
+
+Next: the SPI wrapper (spi_slave, host_controller, the final top level),
+then the toolchain and example programs.

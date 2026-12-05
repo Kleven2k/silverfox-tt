@@ -4,8 +4,8 @@
 **Status:** Draft / living specification  
 **Host transport:** 4-wire SPI slave  
 **SPI mode:** Mode 0 (`CPOL=0`, `CPHA=0`)  
-**System clock:** 25 MHz target, subject to post-STA adjustment  
-**Maximum SCLK:** f_clk / 16 (provisionally 1 MHz at 25 MHz)  
+**System clock:** an integer divisor of the demo board's 120 MHz (60, 40, 30, 24 MHz ...), set by post-layout STA  
+**Maximum SCLK:** f_clk / 16 (for example 2.5 MHz at 40 MHz)  
 **Program memory:** 64 × 16-bit instructions
 
 ---
@@ -17,11 +17,12 @@ The Silverfox host interface provides a control and debug path between an extern
 The host interface is intentionally separate from the Silverfox ISA. Protocol programs execute using the architectural state and instructions defined by `isa.md`; the host interface is used to:
 
 - stop execution safely;
-- restart the CPU;
+- restart the CPU, or resume it where it stopped;
 - write program memory;
 - read program memory back;
 - inspect execution status;
-- inspect architectural state.
+- read and write architectural state, which gives programs a data path
+  to and from the host.
 
 The initial implementation uses a 4-wire SPI slave.
 
@@ -246,6 +247,29 @@ RESTART
 
 The CPU must never execute a partially loaded program during this sequence.
 
+### 5.4 RESUME
+
+`RESUME` releases hold **without** resetting the CPU, so a stopped program
+continues from where it stopped, with whatever state the host has written
+meanwhile (see `WRITE_STATE`, section 8.1).
+
+- `RESUME` is accepted only while the CPU is held; otherwise it is rejected
+  with result code `0x03`.
+- If the CPU had halted on a `HALT` instruction (`HALT_STATUS = 01`),
+  `RESUME` also clears that halt and continues at `PC + 1`, the instruction
+  after the `HALT`. A program can therefore use `HALT` to mean "yield to the
+  host": stop, let the host read or write state, then continue.
+- An illegal-instruction trap (`HALT_STATUS = 10`) is a fault, not a pause.
+  `RESUME` does not clear it: the CPU stays halted on the illegal word.
+  Use `RESTART` to recover.
+
+`RESUME` and `RESTART` differ only in whether the CPU state is cleared:
+
+| Command | Hold | CPU state | Continues at |
+|---|---|---|---|
+| `RESTART` | released | cleared (PC = 0, X = Y = C = 0, ...) | address 0 |
+| `RESUME` | released | kept | current PC, or PC + 1 after a `HALT` |
+
 ---
 
 ## 6. Program-memory host access
@@ -360,19 +384,54 @@ zero-extended to 16 bits. `PC` and halt status are read with `STATUS`.
 value immediately before the command's execution edge: a snapshot for
 inspection, not a guaranteed way to stream data out of a running program.
 
-The initial host data path does not require a mailbox or FIFO.
+### 8.1 WRITE_STATE
 
-A receive-oriented protocol program may therefore use the following pattern:
+`WRITE_STATE` writes one architectural register. It uses the same selectors
+as `READ_STATE` (0-5). The value is the low data byte; the high data byte
+must be zero.
+
+- `WRITE_STATE` is accepted only while the CPU is held; otherwise it is
+  rejected with result code `0x03`.
+- A selector above 5 is rejected with `0x02`; a nonzero high data byte with
+  `0x04`.
+- Writing `PINS_OUT`, `PINS_OE` or `UO_OUT` changes the pins immediately,
+  as the same write by a program would.
+
+### 8.2 Host data path
+
+`READ_STATE`, `WRITE_STATE`, `HALT` and `RESUME` together let a program
+exchange data with the host one byte at a time, without a mailbox. The
+program uses `HALT` as its synchronization point:
 
 ```text
-receive one byte into X
-HALT
-host polls STATUS
-host issues READ_STATE
-host reads X
+host -> chip (for example, bytes for UART TX):
+
+  program:  loop:  ... send X ...
+                   HALT              ; "ready for the next byte"
+                   JMP loop
+  host:     poll STATUS until HALT_STATUS = 01
+            STOP
+            WRITE_STATE X = next byte
+            RESUME                   ; continues after the HALT
 ```
 
-A dedicated mailbox may be added in a later version if required by workloads.
+```text
+chip -> host (for example, bytes from UART RX):
+
+  program:  loop:  ... receive a byte into X ...
+                   HALT              ; "a byte is ready"
+                   JMP loop
+  host:     poll STATUS until HALT_STATUS = 01
+            READ_STATE X
+            STOP
+            RESUME                   ; receive the next byte
+```
+
+The program is stopped while the host exchanges each byte, so this suits
+protocols where the chip controls the timing (UART TX, SPI or I2C
+controller). For a receiver that cannot pause the sender, bytes that arrive
+while the program waits for the host are lost; a mailbox or FIFO is a
+possible future extension (section 15).
 
 ---
 
@@ -474,9 +533,11 @@ Silverfox edge detection operates on the synchronized CPU-side samples, not dire
 | `0x00` | `STATUS` | zero / zero | Status word |
 | `0x01` | `STOP` | zero / zero | Zero |
 | `0x02` | `RESTART` | zero / zero | Zero |
+| `0x03` | `RESUME` | zero / zero | Zero |
 | `0x10` | `WRITE_INSTR` | 0-63 / instruction word | Zero |
 | `0x11` | `READ_INSTR` | 0-63 / zero | Instruction word |
 | `0x20` | `READ_STATE` | selector / zero | Register value, zero-extended to 16 bits |
+| `0x21` | `WRITE_STATE` | selector / value in the low byte | Zero |
 
 The codes are the same as in the previous host-interface proposal; `STOP`
 takes the code of the previous `HALT` command, and the address range grows
@@ -503,6 +564,10 @@ The wrapper and CPU integration must verify at least the following:
 13. After chip reset the CPU is held (`STATUS` reports `HELD = 1`) until `RESTART`.
 14. `WRITE_INSTR` and `READ_INSTR` are rejected with `0x03`, without side effects, while the CPU is not held.
 15. `READ_STATE` rejects selectors above 5 with `0x02`.
+16. `RESUME` releases hold without changing any CPU state, and is rejected with `0x03` while the CPU is not held.
+17. After a `HALT` instruction, `RESUME` continues at the instruction after the `HALT`.
+18. After an illegal-instruction trap, `RESUME` leaves the CPU halted on the illegal word.
+19. `WRITE_STATE` changes only the selected register, and is rejected with `0x03` while the CPU is not held, `0x02` for a selector above 5, and `0x04` for a nonzero high data byte.
 
 ---
 
@@ -530,16 +595,9 @@ when HALT:
     READ_STATE
 ```
 
-For a receive demo:
-
-```text
-program receives one protocol byte into X
-program executes HALT
-host observes HALT through STATUS
-host reads X through READ_STATE
-```
-
-This is sufficient for the initial demonstration without a mailbox.
+To send or receive a stream of bytes, the program yields with `HALT`
+after each byte and the host continues it with `RESUME`, exchanging the
+byte with `WRITE_STATE` or `READ_STATE` in between (section 8.2).
 
 ---
 
@@ -549,8 +607,7 @@ Possible future host-interface extensions include:
 
 - host-to-core mailbox;
 - core-to-host mailbox;
-- FIFO access;
-- host writes to selected architectural registers;
+- FIFO access, so a receiver does not lose bytes while the host is busy;
 - trace/debug state;
 - execution stepping;
 - breakpoint support.
