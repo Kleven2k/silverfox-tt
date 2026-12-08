@@ -160,6 +160,10 @@ let create scope (i : _ I.t) =
       ; prog_we
       ; prog_addr
       ; prog_data
+      ; resume = gnd
+      ; state_we = gnd
+      ; state_sel = zero 3
+      ; state_data = zero Isa.Arch.data_width
       }
   in
 

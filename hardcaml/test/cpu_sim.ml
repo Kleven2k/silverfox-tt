@@ -28,11 +28,25 @@ let cycle_n sim n =
   done
 ;;
 
+(* --- Host-control initialization --- *)
+
+let clear_host_actions (inputs : _ Cpu.I.t) =
+  inputs.resume := Bits.gnd;
+  inputs.state_we := Bits.gnd;
+  
+  inputs.state_sel := Bits.zero 3;
+  inputs.state_data := Bits.zero Isa.Arch.data_width
+;;
+
+(* --- Reset helpers --- *)
+
 let reset_dut sim (inputs : _ Cpu.I.t) =
   inputs.reset := Bits.vdd;
   inputs.cpu_reset := Bits.gnd;
   inputs.hold := Bits.gnd;
   inputs.prog_we := Bits.gnd;
+
+  clear_host_actions inputs;
 
   Cyclesim.cycle sim;
 
@@ -45,10 +59,14 @@ let cpu_restart sim (inputs : _ Cpu.I.t) =
   inputs.hold := Bits.gnd;
   inputs.prog_we := Bits.gnd;
 
+  clear_host_actions inputs;
+
   Cyclesim.cycle sim;
 
   inputs.cpu_reset := Bits.gnd
 ;;
+
+(* --- Program-memory helpers --- *)
 
 let load_word sim (inputs : _ Cpu.I.t) ~addr ~data =
   inputs.prog_we := Bits.vdd;
@@ -97,7 +115,9 @@ let hold_prog_we sim (inputs : _ Cpu.I.t) n =
   cycle_n sim n;
 
   inputs.prog_we := Bits.gnd
-;; 
+;;
+
+(* --- Host execution-control helpers --- *)
 
 let hold_cpu sim (inputs : _ Cpu.I.t) n =
   inputs.hold := Bits.vdd;
@@ -105,10 +125,43 @@ let hold_cpu sim (inputs : _ Cpu.I.t) n =
   inputs.hold := Bits.gnd
 ;;
 
+(* Pulse RESUME while held.
+   Leave HOLD asserted so the caller can inspect the result. *)
+let resume_cpu sim (inputs : _ Cpu.I.t) =
+  inputs.hold := Bits.vdd;
+  inputs.prog_we := Bits.gnd;
+  inputs.state_we := Bits.gnd;
+  inputs.resume := Bits.vdd;
+
+  Cyclesim.cycle sim;
+
+  inputs.resume := Bits.gnd
+;;
+
+(* Write one architectural register while held.
+   LeaveHOLD asserted after the write. *)
+let write_state sim (inputs : _ Cpu.I.t) ~sel ~data =
+  inputs.hold := Bits.vdd;
+  inputs.prog_we := Bits.gnd;
+  inputs.resume := Bits.gnd;
+
+  set_int inputs.state_sel ~width:3 sel;
+
+  set_int inputs.state_data ~width:Isa.Arch.data_width data;
+
+  inputs.state_we := Bits.vdd;
+
+  Cyclesim.cycle sim;
+
+  inputs.state_we := Bits.gnd
+;;
+
 (* --- Execution helpers --- *)
 
 let run_cycles sim (inputs : _ Cpu.I.t) n =
   inputs.hold := Bits.gnd;
   inputs.prog_we := Bits.gnd;
+  inputs.resume := Bits.gnd;
+  inputs.state_we := Bits.gnd;
   cycle_n sim n
 ;;

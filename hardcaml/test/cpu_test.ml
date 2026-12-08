@@ -359,3 +359,315 @@ let%test_unit "hold reads program memory through the fetch port" =
   [%test_result: int] (get_int outputs.y) ~expect:0;
   [%test_result: int] (get_int outputs.pc) ~expect:2
 ;;
+
+(* --- RESUME tests --- *)
+
+let%test_unit "resume after HALT continues at PC + 1 and keeps state" =
+  let sim = create_sim () in
+  let inputs = Cyclesim.inputs sim in
+  let outputs = Cyclesim.outputs sim in
+
+  inputs.ui_in := Bits.zero Isa.Arch.data_width;
+  inputs.uio_in := Bits.zero Isa.Arch.data_width;
+
+  reset_dut sim inputs;
+
+  let program =
+    [ set_reg Isa.Register.X 0x5A
+    ; halt
+    ; set_reg Isa.Register.Y 0x11
+    ; halt
+    ]
+  in
+
+  List.iteri program ~f:(fun addr instruction ->
+    load_instruction sim inputs ~addr instruction);
+
+  cpu_restart sim inputs;
+
+  (* SET X, followed by HALT. *)
+  run_cycles sim inputs 2;
+
+  [%test_result: int] (get_int outputs.pc) ~expect:1;
+  [%test_result: int] (get_int outputs.x) ~expect:0x5A;
+
+  [%test_result: int] 
+    (get_int outputs.halt_status)
+    ~expect:Cpu.Halt_status.halt_instruction;
+
+  (* RESUME advances past HALT without clearing state. *)
+  resume_cpu sim inputs;
+
+  [%test_result: int] (get_int outputs.pc) ~expect:2;
+  [%test_result: int] (get_int outputs.x) ~expect:0x5A;
+  [%test_result: int] (get_int outputs.y) ~expect:0;
+
+  [%test_result: int]
+    (get_int outputs.halt_status)
+    ~expect:Cpu.Halt_status.running;
+
+  (* Release HOLD and execute SET Y. *)
+  run_cycles sim inputs 1;
+
+  [%test_result: int] (get_int outputs.pc) ~expect:3;
+  [%test_result: int] (get_int outputs.y) ~expect:0x11;
+  [%test_result: int] (get_int outputs.x) ~expect:0x5A;
+
+  (* The following HALT must still work. *)
+  run_cycles sim inputs 1;
+
+  [%test_result: int] (get_int outputs.pc) ~expect:3;
+
+  [%test_result: int] 
+    (get_int outputs.halt_status)
+    ~expect:Cpu.Halt_status.halt_instruction
+;;
+
+let%test_unit "resume does not clear an illegal-instruction trap" =
+  let sim = create_sim () in
+  let inputs = Cyclesim.inputs sim in
+  let outputs = Cyclesim.outputs sim in
+
+  inputs.ui_in := Bits.zero Isa.Arch.data_width;
+  inputs.uio_in := Bits.zero Isa.Arch.data_width;
+
+  reset_dut sim inputs;
+
+  (* SET with reserved destination 110. *)
+  let illegal_word =
+    0
+    |> Isa.Field.put Isa.Field.opcode (Isa.Opcode.to_bits Isa.Opcode.Set)
+    |> Isa.Field.put Isa.Field.arg1 0b110
+  in
+
+  load_word sim inputs ~addr:0 ~data:illegal_word;
+
+  cpu_restart sim inputs;
+
+  (* Execute the illegal instruction. *)
+  run_cycles sim inputs 1;
+
+  [%test_result: int] (get_int outputs.pc) ~expect:0;
+
+  [%test_result: int]
+    (get_int outputs.halt_status)
+    ~expect:Cpu.Halt_status.illegal_instruction;
+
+  (* RESUME must not clear an illegal trap. *)
+  resume_cpu sim inputs;
+
+  [%test_result: int] (get_int outputs.pc) ~expect:0;
+
+  [%test_result: int]
+    (get_int outputs.halt_status)
+    ~expect:Cpu.Halt_status.illegal_instruction;
+
+  (* Releasing HOLD must not resume execution. *)
+  run_cycles sim inputs 2;
+
+  [%test_result: int] (get_int outputs.pc) ~expect:0;
+
+  [%test_result: int] 
+    (get_int outputs.halt_status)
+    ~expect:Cpu.Halt_status.illegal_instruction
+;;
+
+let%test_unit "resume while running does nothing by itself" =
+  let sim = create_sim () in
+  let inputs = Cyclesim.inputs sim in
+  let outputs = Cyclesim.outputs sim in
+
+  inputs.ui_in := Bits.zero Isa.Arch.data_width;
+  inputs.uio_in := Bits.zero Isa.Arch.data_width;
+
+  reset_dut sim inputs;
+
+  let program =
+    [ nop
+    ; nop
+    ; halt
+    ]
+  in
+
+  List.iteri program ~f:(fun addr instruction ->
+    load_instruction sim inputs ~addr instruction);
+
+  cpu_restart sim inputs;
+
+  (* Execute the first NOP. *)
+  run_cycles sim inputs 1;
+
+  [%test_result: int] (get_int outputs.pc) ~expect:1;
+
+  [%test_result: int]
+    (get_int outputs.halt_status)
+    ~expect:Cpu.Halt_status.running;
+
+  (* Point the shared read port at the current instruction. *)
+  set_int inputs.prog_addr ~width:Isa.Arch.pc_width 1;
+
+  (* RESUME while running must not advance PC. *)
+  resume_cpu sim inputs;
+
+  [%test_result: int] (get_int outputs.pc) ~expect:1;
+
+  [%test_result: int]
+    (get_int outputs.halt_status)
+    ~expect:Cpu.Halt_status.running;
+
+  (* Release HOLD and execute the second NOP. *)
+  run_cycles sim inputs 1;
+
+  [%test_result: int] (get_int outputs.pc) ~expect:2;
+
+  [%test_result: int]
+    (get_int outputs.halt_status)
+    ~expect:Cpu.Halt_status.running
+;;
+
+(* --- WRITE_STATE tests --- *)
+
+let%test_unit "WRITE_STATE writes exactly the selected register" =
+  let sim = create_sim () in
+  let inputs = Cyclesim.inputs sim in
+  let outputs = Cyclesim.outputs sim in
+
+  inputs.ui_in := Bits.zero Isa.Arch.data_width;
+  inputs.uio_in := Bits.zero Isa.Arch.data_width;
+
+  reset_dut sim inputs;
+  cpu_restart sim inputs;
+
+  let read_state () =
+    [ get_int outputs.x
+    ; get_int outputs.y
+    ; get_int outputs.c
+    ; get_int outputs.pins_out
+    ; get_int outputs.pins_oe
+    ; get_int outputs.uo_out
+    ]
+  in
+
+  (* All writable registers start at zero. *)
+  [%test_result: int list]
+    (read_state ())
+    ~expect:[ 0; 0; 0; 0; 0; 0 ];
+
+  let values =
+    [ 0x11
+    ; 0x22
+    ; 0x33
+    ; 0x44
+    ; 0x55
+    ; 0x66
+    ]
+  in
+
+  List.iteri values ~f:(fun sel data ->
+    write_state sim inputs ~sel ~data;
+
+    (* Previously written registers retain their values.
+       Registers not yet written must still be zero. *)
+    let expected =
+      List.mapi values ~f:(fun index value ->
+        if index <= sel
+        then value
+        else 0)
+    in
+
+    [%test_result: int list]
+      (read_state ())
+      ~expect:expected;
+
+    (* Host writes must not execute instructions. *)
+    [%test_result: int] (get_int outputs.pc) ~expect:0;
+
+    [%test_result: int]
+      (get_int outputs.halt_status)
+      ~expect:Cpu.Halt_status.running);
+
+  (* Changing state_data without state_we must do nothing. *)
+  set_int inputs.state_data ~width:Isa.Arch.data_width 0xFF;
+
+  cycle_n sim 3;
+
+  [%test_result: int list]
+    (read_state ())
+    ~expect:values;
+
+  [%test_result: int] (get_int outputs.pc) ~expect:0
+;;
+
+(* --- Host data-path tests --- *)
+
+let%test_unit "host data path: write X, resume, the program uses it" =
+  let sim = create_sim () in
+  let inputs = Cyclesim.inputs sim in
+  let outputs = Cyclesim.outputs sim in
+
+  inputs.ui_in := Bits.zero Isa.Arch.data_width;
+  inputs.uio_in := Bits.zero Isa.Arch.data_width;
+
+  reset_dut sim inputs;
+
+  let program =
+    [ halt
+    ; Isa.Instruction.Mov
+        { destination = Isa.Mov.Destination.Uo_out
+        ; source = Isa.Mov.Source.X
+        }
+    ; halt
+    ]
+  in
+
+  List.iteri program ~f:(fun addr instruction ->
+    load_instruction sim inputs ~addr instruction);
+
+  cpu_restart sim inputs;
+
+  (* The program yields control to the host. *)
+  run_cycles sim inputs 1;
+
+  [%test_result: int] (get_int outputs.pc) ~expect:0;
+
+  [%test_result: int]
+    (get_int outputs.halt_status)
+    ~expect:Cpu.Halt_status.halt_instruction;
+
+  (* The host supplies data through X. *)
+  write_state sim inputs ~sel:0 ~data:0xA5;
+
+  [%test_result: int] (get_int outputs.x) ~expect:0xA5;
+  [%test_result: int] (get_int outputs.uo_out) ~expect:0;
+  [%test_result: int] (get_int outputs.pc) ~expect:0;
+
+  [%test_result: int]
+    (get_int outputs.halt_status)
+    ~expect:Cpu.Halt_status.halt_instruction;
+
+  (* Resume without clearing the host-supplied data. *)
+  resume_cpu sim inputs;
+
+  [%test_result: int] (get_int outputs.pc) ~expect:1;
+  [%test_result: int] (get_int outputs.x) ~expect:0xA5;
+  [%test_result: int] (get_int outputs.uo_out) ~expect:0;
+
+  [%test_result: int]
+    (get_int outputs.halt_status)
+    ~expect:Cpu.Halt_status.running;
+
+  (* Release HOLD and execute MOV UO_OUT, X. *)
+  run_cycles sim inputs 1;
+
+  [%test_result: int] (get_int outputs.uo_out) ~expect:0xA5;
+  [%test_result: int] (get_int outputs.pc) ~expect:2;
+
+  (* Yield to the host again. *)
+  run_cycles sim inputs 1;
+
+  [%test_result: int] (get_int outputs.pc) ~expect:2;
+
+  [%test_result: int]
+    (get_int outputs.halt_status)
+    ~expect:Cpu.Halt_status.halt_instruction
+;;

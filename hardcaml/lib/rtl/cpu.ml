@@ -18,6 +18,9 @@ module I = struct
        While high, execution is paused without modifying program memory. *)
     ; hold : 'a
 
+    (* Resume after SYS HALT without clearing architectural state. *)
+    ; resume : 'a
+
     (* Already synchronized protocol inputs. *)
     ; ui_in : 'a [@bits Isa.Arch.data_width]
     ; uio_in : 'a [@bits Isa.Arch.data_width]
@@ -26,6 +29,11 @@ module I = struct
     ; prog_we : 'a 
     ; prog_addr : 'a [@bits Isa.Arch.pc_width]
     ; prog_data : 'a [@bits Isa.Arch.instruction_width]
+
+    (* Host architectural-state write port. *)
+    ; state_we : 'a 
+    ; state_sel : 'a [@bits 3]
+    ; state_data : 'a [@bits Isa.Arch.data_width]
     }
   [@@deriving hardcaml]
 end
@@ -264,6 +272,13 @@ let create scope (i : _ I.t) =
 
   let is_running = halt_status ==:. Halt_status.running in
 
+  (* RESUME only applies to an explicit SYS HALT.
+     An illegal-instruction trap requires a restart. *)
+  let resume_from_halt =
+    i.resume
+    &: (halt_status ==:. Halt_status.halt_instruction)
+  in
+
   (* Program writes pause execution.
   
      This lets the host:
@@ -488,59 +503,77 @@ let create scope (i : _ I.t) =
         pc_plus_one)
   in
   let pc_next_value =
-    mux2 (execute &: ~:(sys_halt)) pc_after_execute
-      (mux2 delay_done pc_plus_one
-        pc)
+    mux2 resume_from_halt pc_plus_one  
+      (mux2 (execute &: ~:(sys_halt)) pc_after_execute
+        (mux2 delay_done pc_plus_one
+          pc))
   in
+
+  (* --- Host state write --- *)
+
+  let state_write selector =
+    i.state_we &: (i.state_sel ==:. selector)
+  in
+
+  let write_x = state_write 0 in
+  let write_y = state_write 1 in
+  let write_c = state_write 2 in
+  let write_pins_out = state_write 3 in
+  let write_pins_oe = state_write 4 in
+  let write_uo_out = state_write 5 in
 
   (* --- X / Y / C next-state logic --- *)
 
   let x_next_value = 
-    mux2 (execute &: set_x)
-      decoded.set_value
-      (mux2 (execute &: mov_x) mov_value
-        (mux2 (execute &: in_x) (shift_in x) 
-          (mux2 (execute &: out_x) (shift_out x) x)))
+    mux2 write_x i.state_data
+      (mux2 (execute &: set_x) decoded.set_value
+        (mux2 (execute &: mov_x) mov_value
+          (mux2 (execute &: in_x) (shift_in x) 
+            (mux2 (execute &: out_x) (shift_out x) x))))
   in
+  
   let y_next_value = 
-    mux2 (execute &: set_y) 
-      decoded.set_value 
-      (mux2 (execute &: mov_y) mov_value
-        (mux2 (execute &: in_y) (shift_in y) 
-          (mux2 (execute &: out_y) (shift_out y) y))) 
+    mux2 write_y i.state_data
+      (mux2 (execute &: set_y) decoded.set_value 
+        (mux2 (execute &: mov_y) mov_value
+          (mux2 (execute &: in_y) (shift_in y) 
+            (mux2 (execute &: out_y) (shift_out y) y))))
   in
+  
   let c_next_value = 
-    mux2 (execute &: set_c) decoded.set_value 
-      (mux2 (execute &: mov_c) mov_value
-        (mux2 c_decrement c_minus_one 
-          c)) 
+    mux2 write_c i.state_data
+      (mux2 (execute &: set_c) decoded.set_value 
+        (mux2 (execute &: mov_c) mov_value
+          (mux2 c_decrement c_minus_one c))) 
   in
 
   (* --- GPIO next-state logic --- *)
 
   let pins_out_next_value = 
-    mux2 (execute &: set_pins_out) pins_out_after_set 
-      (mux2 (execute &: mov_pins_out) mov_value
-        (mux2 
-          (execute &: out_write_pins_out) 
-          pins_out_after_out 
-          pins_out))
+    mux2 write_pins_out i.state_data
+      (mux2 (execute &: set_pins_out) pins_out_after_set 
+        (mux2 (execute &: mov_pins_out) mov_value
+          (mux2 (execute &: out_write_pins_out) 
+            pins_out_after_out 
+            pins_out)))
   in
+
   let pins_oe_next_value = 
-    mux2 (execute &: set_pins_oe) pins_oe_after_set 
-      (mux2 (execute &: mov_pins_oe) mov_value
-        (mux2 
-          (execute &: out_write_pins_oe)
-          pins_oe_after_out
-          pins_oe))
+    mux2 write_pins_oe i.state_data
+      (mux2 (execute &: set_pins_oe) pins_oe_after_set 
+        (mux2 (execute &: mov_pins_oe) mov_value
+          (mux2 (execute &: out_write_pins_oe)
+            pins_oe_after_out
+            pins_oe)))
   in
+
   let uo_out_next_value = 
-    mux2 (execute &: set_uo_out) uo_out_after_set
-      (mux2 (execute &: mov_uo_out) mov_value
-        (mux2
-          (execute &: out_write_uo)
-          uo_out_after_out
-          uo_out))
+    mux2 write_uo_out i.state_data
+      (mux2 (execute &: set_uo_out) uo_out_after_set
+        (mux2 (execute &: mov_uo_out) mov_value
+          (mux2 (execute &: out_write_uo)
+            uo_out_after_out
+            uo_out)))
   in
 
   (*--- DELAY state --- *)
@@ -570,13 +603,11 @@ let create scope (i : _ I.t) =
        - already HALTed CPU
   *)
   let halt_status_next_value =
-    mux2 
-      trap
-      illegal_status
-      (mux2
-        halting
-        halt_status_value
-        halt_status)
+    mux2 resume_from_halt
+      (of_int_trunc ~width:2 Halt_status.running)
+      (mux2 trap illegal_status
+        (mux2 halting halt_status_value 
+          halt_status))
   in
 
   (* --- Connect next-state logic to register inputs --- *)
