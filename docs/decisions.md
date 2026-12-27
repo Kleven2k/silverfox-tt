@@ -618,3 +618,33 @@ the spec changes and this entry.
 
 Next: the SPI wrapper (spi_slave, host_controller, the final top level),
 then the toolchain and example programs.
+
+## 27-12-2026 - System clock reduced to 40 MHz
+A GDS run failed at 60 MHz although src/project.v had not changed since the
+run that passed. The Tiny Tapeout action had been updated in between:
+LibreLane went from 3.1.0.dev8 to 3.1.0, with a new synthesis option
+(SYNTH_ABC_USE_MFS) and a new tool environment, so the same RTL synthesised
+to a different netlist. Setup slack in the slow corner (1.08 V, 125 C) went
+from +0.99 ns to -0.44 ns, with 10 violations; hold, DRC and LVS were clean.
+The flow ran to the end and the timing check failed it.
+
+This was the risk recorded on 05-12: about 1 ns of slack, 6 % of the
+period. Switched to the documented fallback, 40 MHz (25 ns, the demo
+board's 120 MHz divided by 3), which had about 7 ns of slack in the slow
+corner. SCLK is now at most 2.5 MHz (f_clk / 16). For the protocols the
+loss is small: 347 cycles per bit at 115200 baud instead of 520.
+
+Why not fix the critical path instead and keep 60 MHz: it runs through the
+shared program-memory read port, the decoder and the next-state logic, and
+closing it would need RTL changes or custom timing constraints, each
+verified by a two-hour GDS run, three weeks before the deadline. The full
+SPI host interface also still had to be added to the netlist.
+
+Lesson: a few percent of slack is not a margin when the tools can change
+underneath you. How it was found: the failure log only said "harden
+failed"; comparing the run's resolved.json and synthesised netlist with the
+last passing run showed the tool-version change.
+
+AI use: Claude read the failed run's logs, compared them with the passing
+run to find the tool update, and recommended the fallback; I made the
+config change, and Claude updated host-interface.md and wrote this entry.

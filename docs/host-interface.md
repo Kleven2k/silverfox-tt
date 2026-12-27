@@ -4,8 +4,8 @@
 **Status:** Draft / living specification  
 **Host transport:** 4-wire SPI slave  
 **SPI mode:** Mode 0 (`CPOL=0`, `CPHA=0`)  
-**System clock:** 60 MHz (the demo board's 120 MHz divided by 2); 40 MHz is the fallback  
-**Maximum SCLK:** f_clk / 16 (3.75 MHz at 60 MHz)  
+**System clock:** 40 MHz (the demo board's 120 MHz divided by 3)  
+**Maximum SCLK:** f_clk / 16 (2.5 MHz at 40 MHz)  
 **Program memory:** 64 × 16-bit instructions
 
 ---
@@ -78,16 +78,17 @@ Timing requirements, in main-clock periods:
 This gives a maximum `SCLK` of `f_clk / 16`:
 
 ```text
-system clock 60 MHz  ->  SCLK <= 3.75 MHz, 50% duty cycle
-system clock 40 MHz  ->  SCLK <= 2.5 MHz   (fallback)
+system clock 40 MHz  ->  SCLK <= 2.5 MHz, 50% duty cycle
 ```
 
-The system clock is 60 MHz, the highest the demo board offers (its clock
-is 120 MHz divided by an integer). The design meets timing at 60 MHz with
-about 1 ns of setup slack in the slow corner, so every GDS run must be
-checked; if a later change breaks it, the clock falls back to 40 MHz and
-the SCLK limit falls with it. The host must also meet MOSI setup/hold
-timing around the rising `SCLK` edge.
+The system clock is 40 MHz. The demo board makes its clock by dividing
+120 MHz by an integer, so the choices are 60, 40, 30 MHz and lower. 60 MHz
+met timing with only about 1 ns of setup slack in the slow corner, and a
+later update of the Tiny Tapeout flow (with unchanged RTL) turned that into
+a violation. At 40 MHz the slack was about 7 ns, enough to absorb tool
+updates and the rest of the host interface (see decisions.md, 27-12-2026).
+The host must also meet MOSI setup/hold timing around the rising `SCLK`
+edge.
 
 These are design limits to verify in simulation and timing analysis, not
 measured silicon capabilities.
