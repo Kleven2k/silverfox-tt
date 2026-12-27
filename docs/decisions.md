@@ -648,3 +648,41 @@ last passing run showed the tool-version change.
 AI use: Claude read the failed run's logs, compared them with the passing
 run to find the tool update, and recommended the fallback; I made the
 config change, and Claude updated host-interface.md and wrote this entry.
+
+## 28-12-2026 - Four cores, to use the 8x4 area
+The complete single-core chip passed GDS, precheck and the gate-level tests
+at 40 MHz (+5.7 ns slack in the slow corner) and was merged to main as
+v0.3-chip-complete. It uses only about 12 % of the 8x4 area: one core with
+its 64-word memory is about 10-11 %, the host interface a few hundred
+cells. The competition favours designs that make the most of the area, and
+names running protocols concurrently as a plus.
+
+Decision: up to four independent cores, chosen with a num_cores build
+parameter (4 by default), expected to use about 50 % of the area.
+- Each core is the existing, verified Cpu with its own program memory,
+  registers and hold. The ISA and the model do not change.
+- The core is chosen by address[7:6] in every host command. Core 0 keeps
+  the single-core frame format, so existing host code still works.
+- Inputs go to every core. Each output pin has a 2-bit owner, set by the
+  host with WRITE_OWNERS/READ_OWNERS (one frame per bank); after reset core 0
+  owns every pin. A uio owner moves value and output enable together.
+- Ownership may change while cores run; it is only a multiplexer.
+
+Why about 50 % and not more: the space that is not cells is needed for
+routing, the clock tree, hold buffers and the power grid; the Tiny Tapeout
+default placement density is 60 %, and congestion and timing get much worse
+above roughly 60-70 %. More than four cores would also need a wider core
+field than the address byte has room for. Four engines running at once is
+a clear, demonstrable use of the area; more would add risk, not much
+capability.
+
+Left out to finish in time: communication between cores (which would allow
+protocol bridges) and starting several cores on the same clock edge. Both
+are listed as future extensions in host-interface.md.
+
+Stop point: if four cores are not green in GDS by 6 January, the submission
+falls back to v0.3-chip-complete, or to fewer cores via num_cores.
+
+AI use: Claude proposed multi-core as the way to use the area, the core
+field in the address byte, the ownership scheme and the stop point, and
+wrote the spec changes and this entry; I decided to go ahead with it.
