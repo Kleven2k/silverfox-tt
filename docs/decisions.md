@@ -162,3 +162,489 @@ the current loop approach can't express cleanly; a specific program
 actually runs out of instruction memory and needs the space back; or
 there's spare time near submission specifically to strengthen the
 "divergence from PIO" verification-methodology story.
+
+## 22-09-2026 - Found a serious gap: the chip was never actually reprogrammable
+A self-review re-reading the competition brief's actual wording caught
+something bigger than the ISA-divergence discussion above: "Your chip
+should be reprogrammable enough to support new protocols after
+fabrication." Isa.hierarchical ~program takes a plain OCaml list and bakes
+it into a fixed hardware mux at synthesis time -- there was no way to
+change what program runs after the chip is fabricated. What existed was a
+chip that could be *fabricated differently* per protocol, not a chip that
+could be *reprogrammed* after fabrication -- a materially weaker claim than
+the brief asks for, and arguably the single biggest gap in the project at
+the time, since it wasn't "what would we do differently" but "the stated
+requirement isn't met at all yet."
+
+Fix, built out over the following days: `Program_memory` (writable,
+register-based instruction memory, combinational read, reset-to-HALT) and
+`Programmable_core` (wraps it with halt/restart/write_enable/address/
+state-readback control, all internal synchronous ports) let a host stop the
+core, load or read back instructions, and restart it, without RTL
+regeneration. Both reuse `Isa.execute`, the same decoder the original ROM
+demos use, refactored out of the old `compute` function so the writable
+path and the fixed-ROM path share one implementation rather than diverging.
+Verified via `hardcaml/test/programmable_core_test.ml` and
+`program_memory_test.ml`: two different programs loaded into one core with
+a restart between them (proving the memory survives restart and a shorter
+second program's stale tail doesn't get executed), write rejection while
+running, HALT interrupting a stalled WAIT, and disable/reset behavior.
+
+This alone was not enough to close the gap: `Programmable_core`'s ports
+(explicit halt/restart/address/write_data signals, debug state outputs)
+don't match Tiny Tapeout's required top-level pin interface, so it could
+not become `src/project.v`'s top module directly. `Host_bridge` closes that
+last step -- a crude, byte-wide bus on `uio` advanced by a strobe on
+ui_in[1], standing in for the real SPI transport in host-interface.md,
+but real enough that it IS the generated `tt_um_silverfox_kleven2k` top
+level: no protocol program is baked into silicon anymore, and a program can
+be loaded, restarted, and read back entirely through real pins. Verified at
+the Hardcaml level (`host_bridge_test.ml`) and against the generated
+Verilog via cocotb/Icarus (`test/test.py`), then confirmed through a full
+gds/precheck/gl_test pass in CI (see the ihp-sg13cmos5l entry below for
+what that pass actually needed).
+
+Remaining, tracked in roadmap.md: replace Host_bridge's crude byte protocol
+with the real SPI decoder (CS/SCLK/MOSI synchronization, edge detection,
+the full command/result-code framing) described in host-interface.md --
+in progress as `Spi_bridge`, not yet complete or promoted into project.v.
+
+## 23-09-2026 - Repo was on a stale PDK target (ihp-sg13g2); switched to ihp-sg13cmos5l
+The competition blog's template link now points at ttihp-verilog-template's
+cmos5l branch, which targets pdk: ihp-sg13cmos5l with tt-gds-action@ihp-cmos5l
+-- this repo (generated earlier, from whatever the link resolved to at the
+time) was still on ihp-sg13g2 / @ttihp26b throughout .github/workflows/*,
+test/Makefile, and info.yaml. Neither name is obviously wrong on its own
+(ttihp26b is a real, current TT shuttle tag; ihp-sg13g2 is a real PDK), so
+the mismatch went unnoticed until actually diffing this repo against the
+current template.
+
+Confirming this took real effort: an AI web-search/fetch tool returned
+plausible-looking but factually wrong file contents for a third party's repo
+*twice* in the same investigation, momentarily pointing the conclusion the
+wrong way (toward "no change needed"). Only pasting the actual file contents
+directly, copied by hand from the browser, resolved it -- for a decision
+with real fabrication consequences, treat any AI-fetched web content as
+unverified until confirmed by directly reading the source yourself.
+
+Fixed by matching the current template exactly, file by file:
+- .github/workflows/{gds,docs,fpga}.yaml: pdk: ihp-sg13cmos5l, tag @ihp-cmos5l
+- test/Makefile (GATES=yes): sg13cmos5l_io.v / sg13cmos5l_stdcell.v paths
+- .devcontainer/Dockerfile: left as PDK=ihp-sg13g2 -- matches the template
+  exactly (checked directly), so this is a real, current asymmetry between
+  local devcontainer setup and CI, not a leftover to "fix"
+
+This surfaced two further real, PDK-specific gaps once gl_test/precheck
+actually ran against ihp-sg13cmos5l:
+
+1. gl_test: "Unknown module type: ihp_mux2 / ihp_dff_r". sg13cmos5l_stdcell.v
+   instantiates these as Verilog UDPs defined in a separate file
+   (sg13cmos5l_udp.v) that test/Makefile's GATES=yes block didn't include --
+   same class of gap the ihp-sg13g2 PDK had (sg13g2_udp.v), independently
+   confirmed by another competition entrant hitting the identical issue.
+   Fix: add the PDK's *_udp.v file to VERILOG_SOURCES, ahead of *_stdcell.v.
+
+2. precheck (pin check): "Port VGND/VDPWR has too small width: 1.0 < 2.1 um".
+   src/config.json's FP_PDN_VPITCH (38.87, tuned for ihp-sg13g2) had no
+   FP_PDN_VWIDTH override, so LibreLane generated 1.0um PDN rails against
+   this PDK's 2.1um minimum rail width. Fix: FP_PDN_VPITCH 50.0,
+   FP_PDN_VWIDTH 2.1, matching the current template exactly.
+
+Lesson: when a competition/toolchain template updates out from under an
+existing repo, a wholesale diff against the current template (workflows,
+Makefile, config.json, Dockerfile) catches PDK-coupled settings that don't
+announce themselves as wrong -- each one only surfaced as a distinct CI
+failure, one gate at a time (gds -> precheck -> gl_test), rather than all at
+once.
+
+## 15-10-2026 - Restarted the ISA from scratch (v0.3), rewriting the code by hand
+The working design on `main` (Host_bridge + Programmable_core, green on
+gds/precheck/gl_test for ihp-sg13cmos5l) stays untouched as a fallback. The
+restart happens on the `isa-v0.3` branch, with the old code moved to
+`deprecated/` as reference.
+
+Why restart rather than patch:
+- Delay loops dominated programs: UART RX used 30 of 32 instruction words,
+  mostly SET+JMP countdown loops, because the ISA had no direct way to wait
+  a number of cycles.
+- Loop timing was fragile and easy to get wrong silently (the delay_loop_n
+  off-by-two above), since every bit period was hand-assembled from
+  instruction costs.
+- Loop counting shared registers with data: X/Y had to double as counters.
+- Opcode definitions, field positions and execution were tangled together in
+  one isa.ml, with bit positions written separately in encode and in the
+  RTL's select calls.
+
+What v0.3 changes (spec in docs/isa.md; it went through v0.1 -> v0.3, each
+version reviewed against real protocol programs before the next):
+- DELAY instruction: exact 1..8192 cycles in one instruction (encoded as
+  cycles - 1), replacing countdown loops.
+- Dedicated 8-bit loop counter C, so X/Y stay free for data; JMP C_NZ_DEC
+  runs a loop body exactly n times and does not underflow at 0.
+- JMP can branch on a pin level (UART stop bit, I2C ACK/NACK).
+- OUT gets a bank select (UIO/UO) and an open-drain mode for I2C.
+- Program memory 64 words (6-bit PC), still flip-flops.
+- HALT is SYS 000 = 0xE000 on purpose: program memory resets to that value,
+  so empty memory halts instead of sliding through NOPs.
+- Rejected on purpose: a general ALU, memory instructions and interrupts.
+  Each would cost area and verification effort and weaken cycle
+  determinism, and none is needed by UART/SPI/I2C.
+
+Code structure (hardcaml/lib/isa/isa.ml): one module per instruction, each
+with its type, encode, decode and a list of every legal instance. Field
+positions are defined once in a Field module shared by encode, decode and
+(later) the RTL decoder. Bit codes are explicit to_bits/of_bits tables
+rather than derived from constructor order, because the encoding has gaps
+and per-instruction codes (e.g. the same GPIO registers are 011-101 in SET
+but 101-111 in MOV). Instruction types are shaped so illegal instructions
+cannot be constructed (no SET_BITS on X, no open-drain on UO, no MOV into an
+input bank); numeric ranges go through Make_bounded smart constructors.
+
+Verification so far (hardcaml/test/isa_test.ml), per instruction as it is
+added: round trip over every legal instance, a count of legal instances,
+reference encodings computed by hand from the bit layout, and illegal words.
+SET and WAIT are done. Once all eight instructions exist, the top-level
+decode will re-encode and compare to reject reserved bits, and a test over
+all 65,536 words will check encode/decode is one-to-one.
+
+AI use (for the write-up): Claude (Anthropic) reviewed each ISA spec version,
+pointing out timing bugs in the spec's own examples (each UART bit came out
+2 cycles long because loop overhead was not subtracted from the DELAY) and
+gaps such as no pin branch and no OUT bank. It also wrote a complete v0.3
+isa.ml with tests as a reference implementation (kept in deprecated/). I am
+rewriting isa.ml myself, module by module, using that reference to check my
+work, so that I understand and own every part of it; the test helpers were
+suggested by Claude, the reference encodings are worked out by hand. Earlier
+in the project Claude also wrote Host_bridge, the cocotb tests and most of
+the PDK-migration fixes, each verified through the full CI flow.
+
+## 17-10-2026 - ISA v0.3 software side complete: encode/decode verified exhaustively
+All eight instructions (SET, WAIT, IN, OUT, JMP, MOV, DELAY, SYS) are in
+hardcaml/lib/isa/isa.ml, plus the top-level Opcode table and Instruction
+type. Instruction.encode adds the opcode once, on top of each instruction's
+own operand bits; Instruction.decode reads the opcode, dispatches to that
+instruction's decoder, then re-encodes the result and requires an exact match
+with the original word. That last step rejects nonzero reserved bits for every
+instruction at once, without listing reserved fields per instruction.
+
+Verification (hardcaml/test/isa_test.ml, 33 tests, all passing):
+- Per instruction: round trip over every legal instance, a count of legal
+  instances, reference encodings, and illegal words where the instruction's
+  own decoder must reject them (reserved SET destinations, SET_BITS on X/Y/C,
+  open-drain on UO, MOV into an input bank, reserved JMP/SYS codes).
+- Top level: round trip over all instructions, one full-word reference
+  encoding per opcode (HALT = 0xE000, DELAY 1 = 0xC000, ...), reserved-bit
+  words rejected (e.g. 0x8040, a JMP ALWAYS with a pin bit set), and an
+  exhaustive pass over all 65,536 words. Every word either fails to decode
+  or decodes to an instruction that re-encodes to exactly that word, and the
+  number of legal words (14,674) equals the number of legal instructions, so
+  the encoding is one-to-one.
+
+Why both kinds of test are needed: a round trip only proves encode and
+decode agree with each other; it cannot catch both being wrong the same way
+(e.g. a field at the wrong bit position in both). The reference encodings
+were computed by hand from the bit layouts in docs/isa.md, independently of
+the code, so they check the code against the spec. Writing them out also
+caught a mistake in the hand calculation itself (0x1406 vs the correct
+0x1407), which is the point: a disagreement means either the code or the
+calculation is wrong, and both get rechecked. Reference cases were chosen so
+every field is non-zero at least once, since a field that is always zero in
+the references could sit at the wrong position unnoticed.
+
+Lesson from JMP: a per-instruction decoder ignores bits its instruction does
+not use, so "ALWAYS with a pin bit set" decodes fine at that level. That
+test failed when first placed in the JMP section; it belongs at the top
+level, where the re-encode check rejects it. Each layer of tests should
+check only what that layer is responsible for.
+
+AI use in this phase: I wrote each instruction module myself, using Claude's
+reference isa.ml (deprecated/) as an answer key to compare against, and
+Claude explained the OCaml and encoding concepts I had not used before
+(Field get/put and masks, functors and private types, Or_error/let%bind,
+variants vs records) and reviewed each step. The test helpers and the test
+structure were suggested by Claude; the reference encodings were computed by
+hand by me.
+
+Next: bring docs/isa.md up to date with every instruction's bit layout, then
+write a pure OCaml reference model (a step function over PC, X, Y, C, pins and
+the delay counter) that defines what each instruction does, as the oracle for
+lockstep testing of the Hardcaml RTL core.
+
+## 18-10-2026 - The PC wraps from 63 to 0
+Writing the reference model (hardcaml/lib/model/model.ml) forced an answer
+to an open question in docs/isa.md: what happens when the PC passes the last
+program word. Decision: it wraps to 0 (`next_pc = (pc + 1) mod 64`).
+
+Why: a 6-bit counter wraps by itself, so this costs no hardware, while
+"halt at the end" would need extra detection logic and a special case in the
+core. It is also rarely reached: unused program words reset to HALT
+(0xE000), so a program shorter than 64 words that runs past its end hits a
+HALT, not the wrap. Only a full 64-word program without a final HALT or jump
+wraps, and then it restarts from address 0 -- a program bug, but a
+predictable one. RP2040 PIO also wraps around its instruction memory.
+
+Recorded in docs/isa.md section 2 (Program counter) and removed from the open
+questions; checked by the model test "PC wraps from 63 to 0".
+
+## 29-10-2026 - Reference model complete; four semantics decisions it forced
+hardcaml/lib/model/model.ml is a pure OCaml model of the v0.3 ISA: a State
+record, program memory initialised to HALT, one execute function per
+instruction, and `step`, which advances exactly one clock cycle. `run`
+repeats `step` and returns every intermediate state. It uses Isa.decode, so
+the model executes the same machine words the hardware will. 75 tests in
+hardcaml/test/model_test.ml: per-instruction semantics, plus whole programs
+run through `step`, including an 8-N-1 UART transmit of 0x55 that checks
+every bit lasts exactly P cycles (making one data bit a cycle too long, the
+old delay-loop bug, fails this test at bit 2).
+
+Writing `step` forced answers to four open questions in docs/isa.md:
+
+1. Illegal words halt the core. The PC stays on the word and the halt reason
+   records Illegal_instruction with the word, distinct from a HALT
+   instruction. Failures are visible and the cause is inspectable, rather
+   than silently running on as a NOP.
+2. The previous input sample (used by RISE/FALL WAITs) is updated at the end
+   of every cycle, whatever is executing, including during DELAY and while
+   halted. Consequence, now documented and tested: an edge WAIT only sees an
+   edge that happens while it is waiting. Simple to implement and to reason
+   about; programs wait for edges while the line is still idle, which is
+   what protocol receivers do anyway.
+3. The ISA and the model are defined on synchronized inputs. The hardware's
+   2-flop input synchronizer adds a fixed latency; that is an RTL detail,
+   still listed as open in isa.md, to be documented and accounted for when
+   comparing the RTL against the model.
+4. A WAIT whose condition already holds costs exactly 1 cycle.
+
+Also: `step` on a halted core changes nothing except the previous input
+samples, and a running DELAY continues before anything is fetched.
+
+Test-design lessons from this phase, all from bugs or near-misses:
+- Choose inputs where the plausible bug gives a different answer: 0xA5 is a
+  binary palindrome and could not detect a swapped bit order (0xB2 can);
+  SET_BITS and TOGGLE_BITS give the same result unless the mask covers a bit
+  that is already 1; WAIT/IN tests set the other pins and the other bank to
+  the opposite value.
+- Compare the whole state, not single fields, so an instruction changing
+  something it should not is caught.
+- A test that does not compile does not test anything: MOV UI_IN read the
+  UIO bank from the start, and was only caught once its test compiled.
+
+AI use in this phase: I wrote model.ml and most of its tests. Claude
+reviewed each step, explained OCaml errors (argument order, labelled
+arguments, record vs variant syntax), suggested test values that tell
+plausible bugs apart, and fixed argument-order inconsistencies on request.
+Claude also wrote the three whole-program tests above (edge detection across
+steps, an edge missed during DELAY, and UART TX timing) and the
+documentation updates for these decisions.
+
+Next: the Hardcaml RTL core, tested in lockstep against this model.
+
+## 19-11-2026 - RTL core: SET, SYS, JMP and DELAY verified in lockstep
+The Hardcaml core is built from three parts: lib/rtl/decoder.ml (fields and
+the illegal flag, matched against Isa.Instruction.decode on all 65,536
+words), lib/rtl/program_memory.ml (64 x 16-bit words) and lib/rtl/cpu.ml.
+SET, SYS, all seven JMP conditions and DELAY are implemented; WAIT, IN, OUT
+and MOV still behave as NOPs.
+
+Decisions:
+1. Program memory is built from flip-flops with a combinational read, not
+   an SRAM macro. The word at PC is available in the same cycle, so fetch,
+   decode and execute take one clock and one RTL clock equals one model
+   step. An SRAM macro reads synchronously (adding a cycle to every fetch),
+   has no reset, and saves little area at 1 kbit. Latches are the fallback
+   if the GDS run shows the area does not fit.
+2. Two resets. The chip reset clears CPU state and program memory (to
+   HALT). A separate cpu_reset clears only the CPU state, so the host can
+   restart a loaded program without reloading it.
+3. prog_we pauses the CPU (no fetch, no DELAY countdown) while the host
+   writes program memory.
+4. One "may this cycle execute" signal. can_fetch (not paused, running, no
+   DELAY counting down) feeds execute, trap and halting, so new
+   instructions cannot get the pause and halt rules wrong.
+
+Verification: test/lockstep.ml runs the RTL and Model.step side by side
+and compares the whole architectural state after every cycle (17 lockstep
+tests). Setup is chip reset, load all 64 words, then cpu_reset, so the RTL
+starts in exactly Model.State.reset. Every instruction was mutation-checked:
+a deliberate bug was put into the RTL (swapped GPIO operations, PC + 2,
+wrong JMP register, inverted pin level, wrong bank, bit order reversed,
+C_nz_dec off by one, DELAY ending a cycle early, ...) and a test had to fail
+with a message naming the instruction. Two lessons:
+- Test values again mattered: the first GPIO sequence could not tell
+  SET_BITS from TOGGLE_BITS, and a SET/TOGGLE swap passed until the masks
+  were chosen so every step separates all four operations.
+- Lockstep cannot see behaviour the model does not have (prog_we, cpu_reset),
+  so those have directed tests in test/cpu_test.ml.
+
+AI use in this phase: I wrote the decoder, program memory, the cpu
+skeleton, the lockstep harness and most tests, and ran every mutation
+check. Claude reviewed each step, explained Hardcaml and OCaml errors
+(operator precedence, definition order, record annotations), proposed the
+structure for each instruction (signal outline plus code fragments that I
+typed in and adapted), chose the test values (including the GPIO sequence,
+checked with a script), suggested the mutations, did small tidy-ups and the
+DELAY code reordering on request, and wrote this entry.
+
+Next: WAIT, IN, OUT and MOV; then the TT wrapper and a first GDS run.
+
+## 26-11-2026 - Host interface: SPI slave, a hold control, status over SPI
+The core's program-loading ports (prog_we, prog_addr, prog_data, cpu_reset)
+need a transport to the outside. The full contract is in
+docs/host-interface.md; the decisions behind it:
+
+1. A 4-wire SPI slave (CS_N, SCLK, MOSI on ui_in[6:4], MISO on uo_out[1]),
+   the pinout already in info.yaml. It leaves all eight uio pins free for
+   protocol programs (I2C needs them for open-drain), unlike a parallel bus
+   on uio; and unlike SPI without MISO, the host can read status, registers
+   and the program back.
+2. Halt status is exposed only through the SPI STATUS command, with no
+   dedicated pin. Pins are the scarce resource in a protocol emulator, and
+   polling STATUS (about 56 us per frame at 1 MHz SCLK) is fast enough.
+3. The system clock targets 25 MHz, the value the old design passed GDS at;
+   static timing analysis of the new design sets the final value. SCLK is
+   not a clock: it is synchronized and edge-detected in the clk domain, so
+   it must be at most f_clk / 16 (provisionally 1 MHz).
+4. A new hold input pauses the CPU like prog_we, but without writing memory.
+   Without it the CPU would run a half-loaded program between SPI frames
+   and could toggle protocol pins. Loading is STOP, WRITE_INSTR x 64,
+   optional READ_INSTR, RESTART. Chip reset sets hold, so the CPU does
+   nothing until the host sends RESTART.
+5. WRITE_INSTR and READ_INSTR are rejected (result code 0x03) unless the
+   CPU is held, so a running program can never be changed mid-execution.
+6. Program readback shares the fetch read port: while held, memory is read
+   at the host address instead of the PC. A second read port would cost
+   another 16-bit 64:1 mux, as large as the fetch path.
+7. GPIO registers still reset to 0, as in the model, rather than to a
+   protocol idle level (the old design set TX high). The program sets its
+   own idle state; while held, the pins keep their last value.
+8. Host-reserved inputs (ui_in[6:4]) are masked to 0 before the CPU, and
+   uo_out[1] belongs to the wrapper, so programs can neither see host
+   traffic nor disturb MISO.
+9. prev_ui/prev_uio keep sampling while the CPU is held, so a WAIT after a
+   pause compares against recent input, not a value from before the pause.
+   This is RTL behaviour the model does not describe.
+
+STATUS returns halt_status (bits 1:0, the CPU's own encoding), HELD (bit 2)
+and the PC (bits 13:8); READ_STATE selects X, Y, C, PINS_OUT, PINS_OE or
+UO_OUT (selectors 0-5). The frame format, command codes and result codes
+are kept from the previous host-interface proposal, with the address range
+grown from 0-31 to 0-63.
+
+AI use in this phase: the choices in 1-3 were mine, from options and
+recommendations Claude set out (SPI vs a parallel bus vs SPI without MISO;
+status over SPI vs an extra pin; the clock target). Claude proposed hold,
+the shared read port and keeping reset at 0 (4, 6, 7), and recommended the
+smaller choices in 5 and the STATUS/READ_STATE layouts, which I accepted.
+I wrote the first draft of host-interface.md; Claude filled in the frame,
+command and result-code tables from the previous proposal, corrected the
+SCLK limit (the draft gave 25 MHz, the system clock), and wrote this entry
+from my notes.
+
+Next: the hold input and shared read address in cpu.ml, then the SPI
+wrapper.
+
+## 05-12-2026 - The new core through GDS; 8x4, template sync and a host data path
+Four things happened in this phase.
+
+1. The green GDS runs had been building the old design. The Verilog
+   generator was disabled on this branch, so src/project.v was still the
+   Host_bridge design from main, and every GDS run since October passed on
+   that. The cell count gave it away: 578 flip-flops, which fits the old
+   32-word memory, not the new 64-word one. Fix: hold input and shared read
+   port in cpu.ml (verified with directed tests and nine mutations), a
+   temporary top level (lib/rtl/top.ml) with a simple serial loader on the
+   future SPI pins, the generator rewritten to emit it, and temporary cocotb
+   tests that load a program through the pins and check that it runs.
+   Lesson: green CI only means the design that CI built passes. Check that
+   it is the design you think it is (here: the flip-flop count).
+
+2. First numbers for the new core (6x4, 25 MHz constraint): 1180
+   flip-flops (the memory survived synthesis), 7661 cells, 12.7 %
+   utilisation, precheck clean, and the gate-level tests pass. Setup slack
+   in the slow corner was 22.0 ns of 40 ns, a path of about 18.3 ns, so
+   about 54 MHz before the tools have any reason to optimise. The worst
+   path starts in the temporary loader (its write bit, fanning out to the
+   memory), not in the CPU's fetch path. Area and timing, the biggest risk
+   on the list, are not a problem.
+
+3. The competition announcement was updated: 8x4 tiles (about 32,000
+   cells), the template's main branch targets CMOS5L with the ttihp27a
+   action, and the demo board makes its clock by integer division of
+   120 MHz, so 25 MHz is not available. Switched to 8x4 and synced the
+   workflows, test/Makefile, config.json (renamed PDN/IO variables),
+   requirements.txt (cocotb 2.1.0) and the devcontainer with the current
+   template, by cloning it and diffing file by file. The clock is now chosen
+   from 60/40/30/24 MHz.
+
+   Decision: 60 MHz. A GDS run on 8x4 with a 16.667 ns constraint passed
+   with 0 setup and 0 hold violations, but only +0.99 ns of setup slack in
+   the slow corner (1.08 V, 125 C); +6.8 ns typical. To close it the tools
+   swapped in faster cells (mux2/mux4 went from 37 to 899), giving 8937
+   cells and 11.7 % utilisation of 8x4. The worst path now runs from the
+   host address through the shared read port (prog_addr, the hold mux, the
+   64:1 memory mux, the decoder) into the CPU. The SPI wrapper keeps that
+   path, so the slack must be checked after every GDS run. Fallbacks, in
+   order: register or relax the host read path (the CPU never uses the host
+   address while running), or drop to 40 MHz. Why 60 MHz: it is the
+   highest clock the demo board offers, and more cycles per protocol bit
+   help everything (520 cycles per bit at 115200 baud, 40 per bit for
+   low-speed USB); SCLK can then go up to 3.75 MHz.
+
+4. A host data path. Without one, a program could only send bytes built
+   into it, and the host could only read registers. Added two commands to
+   host-interface.md: WRITE_STATE (write X, Y, C or a GPIO register while
+   held) and RESUME (release hold without resetting the CPU). After a HALT
+   instruction, RESUME continues at PC + 1, so HALT becomes "yield to the
+   host": the program sends or receives one byte, halts, the host exchanges
+   the next byte, and resumes it. An illegal-instruction trap is a fault and
+   is not resumed. This costs a few multiplexers and a resume input to the
+   CPU, instead of a mailbox; a mailbox or FIFO stays a future extension,
+   needed only for receivers that cannot pause the sender.
+
+Also noted from the announcement: the judges favour designs that make the
+most of the area, and running protocols concurrently is a plus. The new
+core uses under a quarter of the 8x4 cell budget, so several cores sharing
+the pins is the main candidate for using it; to be decided after the SPI
+wrapper.
+
+AI use in this phase: I wrote the hold tests and ran every mutation check,
+and chose 8x4, the template sync and the host data path from options Claude
+set out. Claude found that the GDS runs were building the old design,
+wrote the temporary top level's fixes, the generator and the temporary
+cocotb tests (checking the test sequence against the Hardcaml top level
+first), read the timing numbers from the GDS logs, compared the updated
+announcement with the project, proposed WRITE_STATE and RESUME, and wrote
+the spec changes and this entry.
+
+Next: the SPI wrapper (spi_slave, host_controller, the final top level),
+then the toolchain and example programs.
+
+## 27-12-2026 - System clock reduced to 40 MHz
+A GDS run failed at 60 MHz although src/project.v had not changed since the
+run that passed. The Tiny Tapeout action had been updated in between:
+LibreLane went from 3.1.0.dev8 to 3.1.0, with a new synthesis option
+(SYNTH_ABC_USE_MFS) and a new tool environment, so the same RTL synthesised
+to a different netlist. Setup slack in the slow corner (1.08 V, 125 C) went
+from +0.99 ns to -0.44 ns, with 10 violations; hold, DRC and LVS were clean.
+The flow ran to the end and the timing check failed it.
+
+This was the risk recorded on 05-12: about 1 ns of slack, 6 % of the
+period. Switched to the documented fallback, 40 MHz (25 ns, the demo
+board's 120 MHz divided by 3), which had about 7 ns of slack in the slow
+corner. SCLK is now at most 2.5 MHz (f_clk / 16). For the protocols the
+loss is small: 347 cycles per bit at 115200 baud instead of 520.
+
+Why not fix the critical path instead and keep 60 MHz: it runs through the
+shared program-memory read port, the decoder and the next-state logic, and
+closing it would need RTL changes or custom timing constraints, each
+verified by a two-hour GDS run, three weeks before the deadline. The full
+SPI host interface also still had to be added to the netlist.
+
+Lesson: a few percent of slack is not a margin when the tools can change
+underneath you. How it was found: the failure log only said "harden
+failed"; comparing the run's resolved.json and synthesised netlist with the
+last passing run showed the tool-version change.
+
+AI use: Claude read the failed run's logs, compared them with the passing
+run to find the tool update, and recommended the fallback; I made the
+config change, and Claude updated host-interface.md and wrote this entry.

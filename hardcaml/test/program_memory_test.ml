@@ -1,63 +1,148 @@
-open! Core 
+open! Core
 open! Hardcaml
-open! Hardcaml_test_harness
+open Silverfox
 
-module Memory = Silverfox.Program_memory
-module Harness = Cyclesim_harness.Make (Memory.I) (Memory.O)
-let ( <--. ) = Bits.( <--. )
+module Sim =
+  Cyclesim.With_interface
+    (Program_memory.I)
+    (Program_memory.O)
 
-let%test_unit "program memory reset, loading and write protection" =
-  Harness.run_advanced
-    ~waves_config:Waves_config.no_waves
-    ~create:(fun (_scope : Scope.t) i -> Memory.create i)
-    (fun (sim : Harness.Sim.t) ->
-      let i = Cyclesim.inputs sim in
-      let o = Cyclesim.outputs sim in
-      let cycle () = Cyclesim.cycle sim in
-      let check_word address expected =
-        i.write_enable <--. 0;
-        i.read_address <--. address;
-        cycle ();
-        [%test_eq: int] (Bits.to_unsigned_int !(o.read_data)) expected
-      in
-      let write address data ~accepted =
-        i.write_address <--. address;
-        i.write_data <--. data;
-        i.write_enable <--. 1;
-        cycle ();
-        [%test_eq: int] (Bits.to_unsigned_int !(o.write_accepted)) accepted;
-        i.write_enable <--. 0
-      in
-      i.rst_n <--. 0;
-      i.halted <--. 1;
-      i.write_enable <--. 0;
-      i.write_address <--. 0;
-      i.write_data <--. 0;
-      i.read_address <--. 0;
-      cycle ();
-      i.rst_n <--. 1;
-      for address = 0 to 31 do 
-        check_word address 0xe000
-      done;
-      for address = 0 to 31 do 
-        write address (0xa500 + address) ~accepted:1
-      done;
-      for address = 0 to 31 do 
-        check_word address (0xa500 + address)
-      done;
-      i.halted <--. 0;
-      write 0 0xffff ~accepted:0;
-      check_word 0 0xa500;
-      i.halted <--. 1;
-      write 32 0xffff ~accepted:0;
-      write 255 0xffff ~accepted:0;
-      check_word 0 0xa500;
-      check_word 31 0xa51f;
-      (* Reset wins even with an otherwise valid write request. *)
-      i.rst_n <--. 0;
-      write 0 0xffff ~accepted:0;
-      i.rst_n <--. 1;
-      for address = 0 to 31 do
-        check_word address 0xe000
-      done)
+let create_sim () =
+  let scope = Scope.create ~flatten_design:true () in
+  Sim.create (Program_memory.create scope)
+;;
+
+let set_int signal ~width value =
+  signal := Bits.of_unsigned_int ~width value 
+;;
+
+let get_int signal =
+  Bits.to_unsigned_int !signal
+;;
+
+let reset_dut sim (inputs : _ Program_memory.I.t) = 
+  inputs.reset := Bits.vdd;
+  Cyclesim.cycle sim;
+  inputs.reset := Bits.gnd
+;;
+
+let write_word sim (inputs : _ Program_memory.I.t) ~addr ~data =
+  inputs.write_enable := Bits.vdd;
+  set_int inputs.write_addr ~width:6 addr;
+  set_int inputs.write_data ~width:16 data;
+
+  Cyclesim.cycle sim;
+  inputs.write_enable := Bits.gnd
+;;
+
+let read_word sim (inputs : _ Program_memory.I.t) (outputs : _ Program_memory.O.t) addr =
+  set_int inputs.read_addr ~width:6 addr;
+
+  (*
+   * write_enable is low, so this clock cannot modify memory.
+   * Cycling here also causes the simulator to evaluate the
+   * combinational read path.
+  *)
+  Cyclesim.cycle sim;
+  get_int outputs.instruction
+;;
+
+let%test_unit "program memory resets every word to HALT" =
+  let sim = create_sim () in
+  let inputs = Cyclesim.inputs sim in
+  let outputs = Cyclesim.outputs sim in
+
+  inputs.write_enable := Bits.gnd;
+
+  reset_dut sim inputs;
+
+  for addr = 0 to Isa.Arch.program_words - 1 do 
+    let instruction = read_word sim inputs outputs addr in
+    [%test_result: Int.Hex.t] instruction ~expect:0xE000
+  done 
+;;
+
+let%test_unit "program memory writes and reads one word" =
+  let sim = create_sim () in
+  let inputs = Cyclesim.inputs sim in
+  let outputs = Cyclesim.outputs sim in
+
+  reset_dut sim inputs;
+
+  write_word sim inputs ~addr:5 ~data:0x1234;
+  [%test_result: Int.Hex.t] (read_word sim inputs outputs 5) ~expect:0x1234
+;;
+
+let%test_unit "writing one address does not change other words" =
+  let sim = create_sim () in
+  let inputs = Cyclesim.inputs sim in
+  let outputs = Cyclesim.outputs sim in
+
+  reset_dut sim inputs;
+
+  write_word sim inputs ~addr:5 ~data:0x1234;
+  [%test_result: Int.Hex.t] (read_word sim inputs outputs 4) ~expect:0xE000;
+  [%test_result: Int.Hex.t] (read_word sim inputs outputs 5) ~expect:0x1234;
+  [%test_result: Int.Hex.t] (read_word sim inputs outputs 6) ~expect:0xE000
+;;
+
+let%test_unit "program memory supports full 64-word address range" =
+  let sim = create_sim () in
+  let inputs = Cyclesim.inputs sim in
+  let outputs = Cyclesim.outputs sim in
+
+  reset_dut sim inputs;
+
+  write_word sim inputs ~addr:0 ~data:0x1111;
+  write_word sim inputs ~addr:17 ~data:0x2222;
+  write_word sim inputs ~addr:63 ~data:0x3333;
+  [%test_result: Int.Hex.t] (read_word sim inputs outputs 0) ~expect:0x1111;
+  [%test_result: Int.Hex.t] (read_word sim inputs outputs 17) ~expect:0x2222;
+  [%test_result: Int.Hex.t] (read_word sim inputs outputs 63) ~expect:0x3333
+;;
+
+let%test_unit "write_enable low prevents writes" =
+  let sim = create_sim () in
+  let inputs = Cyclesim.inputs sim in
+  let outputs = Cyclesim.outputs sim in
+
+  reset_dut sim inputs;
+
+  inputs.write_enable := Bits.gnd;
+  set_int inputs.write_addr ~width:6 7;
+  set_int inputs.write_data ~width:16 0xDEAD;
+
+  Cyclesim.cycle sim;
+  [%test_result: Int.Hex.t] (read_word sim inputs outputs 7) ~expect:0xE000
+;;
+
+let%test_unit "program memory can overwrite a word" =
+  let sim = create_sim () in
+  let inputs = Cyclesim.inputs sim in
+  let outputs = Cyclesim.outputs sim in
+
+  reset_dut sim inputs;
+
+  write_word sim inputs ~addr:10 ~data:0x1111;
+  write_word sim inputs ~addr:10 ~data:0x2222;
+  [%test_result: Int.Hex.t] (read_word sim inputs outputs 10) ~expect:0x2222
+;;
+
+let%test_unit "reset restores programmed words to HALT" =
+  let sim = create_sim () in
+  let inputs = Cyclesim.inputs sim in
+  let outputs = Cyclesim.outputs sim in
+
+  reset_dut sim inputs;
+
+  write_word sim inputs ~addr:3 ~data:0x1234;
+  write_word sim inputs ~addr:9 ~data:0xABCD;
+  [%test_result: Int.Hex.t] (read_word sim inputs outputs 3) ~expect:0x1234;
+  [%test_result: Int.Hex.t] (read_word sim inputs outputs 9) ~expect:0xABCD;
+  
+  reset_dut sim inputs;
+
+  for addr = 0 to Isa.Arch.program_words - 1 do 
+    [%test_result: Int.Hex.t] (read_word sim inputs outputs addr) ~expect:0xE000
+  done
 ;;

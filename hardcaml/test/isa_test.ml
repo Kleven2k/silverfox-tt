@@ -1,161 +1,333 @@
-(* hardcaml_test_harness tests for the ISA core, exercising each opcode's
-   behavior directly on the Hardcaml source (no Verilog generation
-   involved). These are the fast dev-loop tests; the cocotb suite in
-   test/ verifies the same behavior against the actual generated Verilog.
+open! Core 
+open Silverfox.Isa 
 
-   IMPORTANT: any loop here that advances the simulation and samples
-   output per cycle MUST use an explicit `for` loop, not `List.init` --
-   List.init does not guarantee left-to-right evaluation order of ~f when
-   it has side effects, which previously scrambled the OUT test's results
-   silently (see decisions.md, 20-09-2026 entry). *)
-open! Core
-open! Hardcaml
-open! Hardcaml_test_harness
-module Isa = Silverfox.Isa
-module Harness = Cyclesim_harness.Make (Isa.I) (Isa.O)
-module Debug_harness = Cyclesim_harness.Make (Isa.I) (Isa.Debug_o)
+(* 1. Every instruction in [all] survives encode -> decode unchanged. *)
+let check_round_trip ~encode ~decode ~equal ~sexp_of all =
+  List.iter all ~f:(fun i ->
+    match decode (encode i) with
+    | Ok decoded when equal i decoded -> ()
+    | Ok decoded ->
+      raise_s
+        [%message
+          "round trip changed the instruction"
+            ~before:(sexp_of i : Sexp.t)
+            ~after:(sexp_of decoded : Sexp.t)]
+    | Error e ->
+      raise_s [%message "decode failed" ~instruction:(sexp_of i : Sexp.t) (e : Error.t)])
 
-let ( <--. ) = Bits.( <--. )
-
-let%test_unit "SET/JMP toggles TX with period 3 (one-cycle register latency)" =
-  let tx_trace = ref [] in
-  Harness.run_advanced
-    ~waves_config:Waves_config.no_waves
-    ~create:(Isa.hierarchical ~program:Isa.default_program)
-    (fun (sim : Harness.Sim.t) ->
-      let inputs = Cyclesim.inputs sim in
-      let outputs = Cyclesim.outputs sim in
-      let cycle ?n () = Cyclesim.cycle ?n sim in
-      inputs.rst_n <--. 0;
-      inputs.ena <--. 0;
-      inputs.ui_in <--. 0;
-      inputs.uio_in <--. 0;
-      cycle ~n:2 ();
-      inputs.rst_n <--. 1;
-      inputs.ena <--. 1;
-      for _ = 1 to 6 do
-        cycle ();
-        tx_trace := (Bits.to_unsigned_int !(outputs.uo_out) land 1) :: !tx_trace
-      done;
-      tx_trace := List.rev !tx_trace);
-  [%test_eq: int list] !tx_trace [ 1; 0; 0; 1; 0; 0 ]
 ;;
 
-(* OUT sends X's bits LSB-first, one bit per instruction: load X with a
-   known byte via SET, execute 8 OUTs, and check the received bits (read
-   from x_reg's own trace, not uo_out -- see decisions.md for why we
-   moved to reading x_reg directly via Isa.create_debug) match the byte's
-   bits in LSB-first order. *)
-let%test_unit "OUT shifts X out LSB-first" =
-  let byte_to_send = 0b1011_0010 in
-  let program =
-    Isa.encode ~opcode:Isa.Opcode.set ~arg1:Isa.Reg_id.reg_x ~arg2:byte_to_send
-    :: List.init 8 ~f:(fun _ -> Isa.encode ~opcode:Isa.Opcode.out ~arg1:0 ~arg2:0)
-  in
-  let expected_bits = List.init 8 ~f:(fun i -> (byte_to_send lsr i) land 1) in
-  let x_reg_trace = ref [] in
-  Debug_harness.run_advanced
-    ~waves_config:Waves_config.no_waves
-    ~create:(fun (_scope : Scope.t) i -> Isa.create_debug ~program i)
-    (fun (sim : Debug_harness.Sim.t) ->
-      let inputs = Cyclesim.inputs sim in
-      let outputs = Cyclesim.outputs sim in
-      let cycle ?n () = Cyclesim.cycle ?n sim in
-      inputs.rst_n <--. 0;
-      inputs.ena <--. 0;
-      inputs.ui_in <--. 0;
-      inputs.uio_in <--. 0;
-      cycle ~n:2 ();
-      inputs.rst_n <--. 1;
-      inputs.ena <--. 1;
-      for _ = 1 to 10 do
-        cycle ();
-        x_reg_trace := Bits.to_unsigned_int !(outputs.x_reg) :: !x_reg_trace
-      done;
-      x_reg_trace := List.rev !x_reg_trace);
-  let received_bits =
-    List.filteri !x_reg_trace ~f:(fun i _ -> i < 8) |> List.map ~f:(fun x -> x land 1)
-  in
-  [%test_eq: int list] received_bits expected_bits
+(* 2. One instruction encodes to a word you computed by hand. *)
+let check_encodes ~encode instruction ~expect =
+  [%test_result: Int.Hex.t] (encode instruction) ~expect
 ;;
 
-(* IN shifts a new bit into X's MSB each cycle, with old bits sliding
-   down. After 8 calls, the first-received bit ends up at X's LSB and the
-   last-received bit at X's MSB -- this reconstructs a byte sent
-   LSB-first, per isa.md. We drive ui_in with the test byte's bits, LSB
-   first, one per cycle, and check the final X value equals the original
-   byte. *)
-let%test_unit "IN shifts RX bits into X, reconstructing byte LSB-first" =
-  let test_byte = 0b1011_0010 in
-  let program =
-    List.init 8 ~f:(fun _ ->
-      Isa.encode ~opcode:Isa.Opcode.in_ ~arg1:Isa.Reg_id.pin_rx ~arg2:0)
-  in
-  let final_x_reg = ref 0 in
-  Debug_harness.run_advanced
-    ~waves_config:Waves_config.no_waves
-    ~create:(fun (_scope : Scope.t) i -> Isa.create_debug ~program i)
-    (fun (sim : Debug_harness.Sim.t) ->
-      let inputs = Cyclesim.inputs sim in
-      let outputs = Cyclesim.outputs sim in
-      let cycle ?n () = Cyclesim.cycle ?n sim in
-      inputs.rst_n <--. 0;
-      inputs.ena <--. 0;
-      inputs.ui_in <--. 0;
-      inputs.uio_in <--. 0;
-      cycle ~n:2 ();
-      inputs.rst_n <--. 1;
-      inputs.ena <--. 1;
-      for k = 0 to 7 do
-        let bit = (test_byte lsr k) land 1 in
-        inputs.ui_in <--. bit;
-        cycle ();
-        final_x_reg := Bits.to_unsigned_int !(outputs.x_reg)
-      done);
-  [%test_eq: int] !final_x_reg test_byte
+(* 3. A word must be rejected by decode. *)
+let check_illegal ~decode word =
+  match decode word with
+  | Error _ -> ()
+  | Ok _ -> raise_s [%message "expected decode to fail" (word : Int.Hex.t)]
 ;;
 
-(* WAIT should hold PC in place while RX doesn't match the target
-   polarity, then let execution fall through once it does. We hold RX low
-   for 3 cycles (PC should not move), then raise RX high (PC should
-   advance, and the following SET should eventually execute, loading X
-   with 0xFF). *)
-let%test_unit "WAIT stalls PC until RX matches target, then falls through" =
-  let program =
-    [ Isa.encode ~opcode:Isa.Opcode.wait_ ~arg1:Isa.Reg_id.pin_rx ~arg2:1
-    ; Isa.encode ~opcode:Isa.Opcode.set ~arg1:Isa.Reg_id.reg_x ~arg2:0xff
-    ]
-  in
-  let pc_trace = ref [] in
-  let x_reg_trace = ref [] in
-  Debug_harness.run_advanced
-    ~waves_config:Waves_config.no_waves
-    ~create:(fun (_scope : Scope.t) i -> Isa.create_debug ~program i)
-    (fun (sim : Debug_harness.Sim.t) ->
-      let inputs = Cyclesim.inputs sim in
-      let outputs = Cyclesim.outputs sim in
-      let cycle ?n () = Cyclesim.cycle ?n sim in
-      inputs.rst_n <--. 0;
-      inputs.ena <--. 0;
-      inputs.ui_in <--. 0;
-      inputs.uio_in <--. 0;
-      cycle ~n:2 ();
-      inputs.rst_n <--. 1;
-      inputs.ena <--. 1;
-      for _ = 1 to 3 do
-        inputs.ui_in <--. 0;
-        cycle ();
-        pc_trace := Bits.to_unsigned_int !(outputs.pc) :: !pc_trace;
-        x_reg_trace := Bits.to_unsigned_int !(outputs.x_reg) :: !x_reg_trace
-      done;
-      for _ = 1 to 3 do
-        inputs.ui_in <--. 1;
-        cycle ();
-        pc_trace := Bits.to_unsigned_int !(outputs.pc) :: !pc_trace;
-        x_reg_trace := Bits.to_unsigned_int !(outputs.x_reg) :: !x_reg_trace
-      done);
-  let pc_trace = List.rev !pc_trace in
-  let x_reg_trace = List.rev !x_reg_trace in
-  [%test_eq: int list] pc_trace [ 0; 0; 0; 1; 2; 2 ];
-  [%test_eq: int list] x_reg_trace [ 0; 0; 0; 0; 255; 255 ]
+(* --- SET --- *)
+
+let%test_unit "SET: round trip" =
+  check_round_trip
+    ~encode:Set.encode
+    ~decode:Set.decode
+    ~equal:Set.equal
+    ~sexp_of:Set.sexp_of_t
+    Set.all
+;;
+
+let%test_unit "SET: count 3840" =
+  [%test_result: int] (List.length Set.all) ~expect:3840
+;;
+
+let%test_unit "SET: reference encodings" =
+  check_encodes
+    ~encode:Set.encode
+    (Reg { register = C; value = Byte.of_int_exn 8 })
+    ~expect:0x808;
+  check_encodes
+    ~encode:Set.encode
+    (Gpio { register = Pins_out; operation = Set_bits; mask = Byte.of_int_exn 0x01 })
+    ~expect:0x0D01;
+  check_encodes 
+    ~encode:Set.encode
+    (Gpio { register = Pins_oe; operation = Clear_bits; mask = Byte.of_int_exn 0x04 })
+    ~expect:0x1204;
+  check_encodes 
+    ~encode:Set.encode 
+    (Gpio { register = Uo_out; operation = Toggle_bits; mask = Byte.of_int_exn 0xFF })
+    ~expect:0x17FF
+;;
+
+let%test_unit "SET: illegal words" =
+  check_illegal ~decode:Set.decode 0x0100;  (* SET_BITS on X *)
+  check_illegal ~decode:Set.decode 0x1800;  (* reserved encoding 110 *)
+  check_illegal ~decode:Set.decode 0x1C00   (* reserved encoding 111 *)
+;;
+
+(* --- WAIT --- *)
+
+let%test_unit "WAIT: round trip" =
+  check_round_trip 
+    ~encode:Wait.encode 
+    ~decode:Wait.decode 
+    ~equal:Wait.equal
+    ~sexp_of:Wait.sexp_of_t
+    Wait.all
+;;
+
+let%test_unit "WAIT: 64 instructions" =
+  [%test_result: int] (List.length Wait.all) ~expect:64
+;;
+
+let%test_unit "WAIT: reference encodings" = 
+  check_encodes ~encode:Wait.encode
+    { pin = Pin.of_int_exn 0; bank = Uio; condition = Falling } ~expect:0x0003;
+  check_encodes ~encode:Wait.encode
+    { pin = Pin.of_int_exn 3; bank = Ui; condition = High } ~expect:0x0C05;
+  check_encodes ~encode:Wait.encode 
+    { pin = Pin.of_int_exn 7; bank = Ui; condition = Rising } ~expect:0x1C06
+;; 
+
+(* --- IN --- *)
+
+let%test_unit "IN: round trip" =
+  check_round_trip 
+    ~encode:In.encode
+    ~decode:In.decode
+    ~equal:In.equal
+    ~sexp_of:In.sexp_of_t
+    In.all
+;;
+
+let%test_unit "IN: 64 instructions" =
+  [%test_result: int] (List.length In.all) ~expect:64
+;;
+
+let%test_unit "IN: reference encodings" =
+  check_encodes ~encode:In.encode 
+    { pin = Pin.of_int_exn 0; bank = Uio; destination = X; order = Lsb_first } ~expect:0x0000;
+  check_encodes ~encode:In.encode
+    { pin = Pin.of_int_exn 5; bank = Ui; destination = Y; order = Msb_first } ~expect:0x1407;
+  check_encodes ~encode:In.encode
+    { pin = Pin.of_int_exn 2; bank = Uio; destination = Y; order = Lsb_first } ~expect:0x0801
+;;
+
+(* --- OUT --- *)
+
+let%test_unit "OUT: round trip" =
+  check_round_trip
+    ~encode:Out.encode
+    ~decode:Out.decode
+    ~equal:Out.equal
+    ~sexp_of:Out.sexp_of_t
+    Out.all
+;;
+
+let%test_unit "OUT: count" =
+  [%test_result: int] (List.length Out.all) ~expect:96
+;;
+
+let%test_unit "OUT: reference encodings" =
+  check_encodes ~encode:Out.encode 
+    { target = Uio { pin = Pin.of_int_exn 0; mode = Push_pull }; source = X; order = Lsb_first } ~expect:0x0000;
+  check_encodes ~encode:Out.encode 
+    { target = Uio { pin = Pin.of_int_exn 4; mode = Open_drain }; source = Y; order = Msb_first } ~expect:0x100B;
+  check_encodes ~encode:Out.encode
+    { target = Uo { pin = Pin.of_int_exn 7}; source = X; order = Msb_first } ~expect:0x1C06
+;;
+
+let%test_unit "OUT: illegal words" =
+  check_illegal ~decode:Out.decode 0x000C;   (* open-drain on UO *)
+  check_illegal ~decode:Out.decode 0x1C0F
+;;
+
+(* --- JMP --- *)
+
+let%test_unit "JMP: round trip" =
+  check_round_trip
+    ~encode:Jmp.encode
+    ~decode:Jmp.decode
+    ~equal:Jmp.equal
+    ~sexp_of:Jmp.sexp_of_t
+    Jmp.all
+;;
+
+let%test_unit "JMP: count" =
+  [%test_result: int] (List.length Jmp.all) ~expect:2368
+;;
+
+let%test_unit "JMP: reference encodings" =
+  check_encodes ~encode:Jmp.encode 
+    ( Always { target = Target.of_int_exn 0 }) ~expect:0x0000;
+  check_encodes ~encode:Jmp.encode
+    ( If_zero { register = Y; target = Target.of_int_exn 5 }) ~expect:0x0805;
+  check_encodes ~encode:Jmp.encode 
+    ( C_nz_dec { target = Target.of_int_exn 5 }) ~expect:0x1005;
+  check_encodes ~encode:Jmp.encode
+    ( If_pin { level = High; bank = Ui; pin = Pin.of_int_exn 3; target = Target.of_int_exn 10 }) ~expect:0x1ACA;
+  check_encodes ~encode:Jmp.encode
+    ( If_pin { level = Low; bank = Uio; pin = Pin.of_int_exn 7; target = Target.of_int_exn 63 }) ~expect:0x15FF
+;;
+
+let%test_unit "JMP: illegal words" =
+  check_illegal ~decode:Jmp.decode 0x1C00   (* reserved condition 111 *)
+  (* Unused-bit words (e.g. 0x0040, ALWAYS with a pin bit) are rejected by
+     the top-level decode, not here; tested in the Instruction section. *)
+;;
+
+(* --- MOV --- *)
+
+let%test_unit "MOV: round trip" =
+  check_round_trip
+    ~encode:Mov.encode
+    ~decode:Mov.decode 
+    ~equal:Mov.equal
+    ~sexp_of:Mov.sexp_of_t
+    Mov.all
+;;
+
+let%test_unit "MOV: count" =
+  [%test_result: int] (List.length Mov.all) ~expect:48
+;;
+
+let%test_unit "MOV: reference encodings" =
+  check_encodes ~encode:Mov.encode
+    { Mov.destination = X; source = Ui_in } ~expect:0x0003;
+  check_encodes ~encode:Mov.encode
+    { Mov.destination = Pins_out; source = X } ~expect:0x1400;
+  check_encodes ~encode:Mov.encode
+    { Mov.destination = Uo_out; source = Uio_in } ~expect:0x1C04
+;;
+
+let%test_unit "MOV: illegal words" =
+  check_illegal ~decode:Mov.decode 0x0C00;
+  check_illegal ~decode:Mov.decode 0x1001
+;;
+
+
+(* --- DELAY --- *)
+
+let%test_unit "DELAY: round trip" =
+  check_round_trip
+    ~encode:Delay.encode
+    ~decode:Delay.decode 
+    ~equal:Delay.equal
+    ~sexp_of:Delay.sexp_of_t
+    Delay.all
+;;
+
+let%test_unit "DELAY: count" =
+  [%test_result: int] (List.length Delay.all) ~expect:8192
+;;
+
+let%test_unit "DELAY: reference encodings" =
+  let delay n = { Delay.cycles = Delay_cycles.of_int_exn n } in
+  check_encodes ~encode:Delay.encode (delay 1) ~expect:0x0000;      (* minimum *)
+  check_encodes ~encode:Delay.encode (delay 2) ~expect:0x0001;      
+  check_encodes ~encode:Delay.encode (delay 8192) ~expect:0x1FFF;   (* maximum *)
+  check_encodes ~encode:Delay.encode (delay 102) ~expect:0x0065   
+;;
+
+let%test_unit "DELAY: cycle range" =
+  assert (Or_error.is_error (Delay_cycles.of_int 0));     (* no zero-cycle delay *)
+  assert (Or_error.is_error (Delay_cycles.of_int 8193));  (* one past the max *)
+  assert (Or_error.is_ok (Delay_cycles.of_int 1));
+  assert (Or_error.is_ok (Delay_cycles.of_int 8192))
+;;
+
+(* --- SYS --- *)
+
+let%test_unit "SYS: round trip" =
+  check_round_trip
+    ~encode:Sys.encode
+    ~decode:Sys.decode 
+    ~equal:Sys.equal
+    ~sexp_of:Sys.sexp_of_t
+    Sys.all
+;;
+
+let%test_unit "SYS: reference encodings" =
+  check_encodes ~encode:Sys.encode Halt ~expect:0x0000;
+  check_encodes ~encode:Sys.encode Nop ~expect:0x0400;
+;;
+
+let%test_unit "SYS: illegal words" =
+  check_illegal ~decode:Sys.decode 0x0800;
+  check_illegal ~decode:Sys.decode 0x1C00;
+;;
+
+(* --- Top level --- *)
+
+let%test_unit "Instruction: round trip" =
+  check_round_trip
+    ~encode:Instruction.encode
+    ~decode:Instruction.decode
+    ~equal:Instruction.equal
+    ~sexp_of:Instruction.sexp_of_t
+    Instruction.all 
+;;
+
+let%test_unit "Instruction: full-word encodings" =
+  let check i expect = check_encodes ~encode:Instruction.encode i ~expect in
+  (* SET *)
+  check (Set (Reg { register = C; value = Byte.of_int_exn 8 })) 0x0808;
+
+  (* WAIT *)
+  check (Wait { pin = Pin.of_int_exn 3; bank = Ui; condition = High }) 0x2C05;
+
+  (* IN *)
+  check (In { pin = Pin.of_int_exn 2; bank = Uio; destination = Y; order = Lsb_first }) 0x4801;
+
+  (* OUT *)
+  check (Out { target = Uo { pin = Pin.of_int_exn 7}; source = X; order = Msb_first }) 0x7C06;
+
+  (* JMP *)
+  check (Jmp ( If_pin { level = Low; bank = Uio; pin = Pin.of_int_exn 7; target = Target.of_int_exn 63 })) 0x95FF;
+
+  (* MOV *)
+  check (Mov { Mov.destination = Uo_out; source = Uio_in }) 0xBC04;
+
+  (* DELAY *)
+  check (Delay { cycles = Delay_cycles.of_int_exn 1 }) 0xC000;
+
+  (* SYS *)
+  check (Sys Halt) 0xE000;
+  check (Sys Nop) 0xE400
+;;
+
+let%test_unit "Instruction: illegal words" =
+  check_illegal ~decode:Instruction.decode 0x8040;    (* JMP ALWAYS with a pin bit set *)
+  check_illegal ~decode:Instruction.decode 0x2008;    (* WAIT with reserved bit 3 set  *)
+  check_illegal ~decode:Instruction.decode 0x4008;    (* IN with reserved bit 3 set    *)
+  check_illegal ~decode:Instruction.decode 0x6010;    (* OUT with reserved bit 4 set   *)
+  check_illegal ~decode:Instruction.decode 0xA008;    (* MOV with reserved bit 3 set   *)
+  check_illegal ~decode:Instruction.decode 0xE001     (* HALT with a reserved bit set  *)
+;;
+
+let%test_unit "Instruction: all 65,536 words" =
+  let legal = ref 0 in
+  for word = 0 to 0xFFFF do 
+    match Instruction.decode word with 
+    | Error _ -> ()
+    | Ok i ->
+      incr legal;
+      [%test_result: Int.Hex.t] (Instruction.encode i) ~expect:word
+  done;
+  [%test_result: int] (List.length Instruction.all) ~expect:!legal;
+  [%test_result: int] !legal ~expect:14_674
+;;
+
+let%test_unit "Instruction: cycle costs" =
+  [%test_result: int option] (Instruction.cycles (Sys Nop)) ~expect:(Some 1);
+  [%test_result: int option] (Instruction.cycles (Sys Halt)) ~expect:None;
+  [%test_result: int option]
+    (Instruction.cycles (Delay { cycles = Delay_cycles.of_int_exn 102 })) ~expect:(Some 102);
+  [%test_result: int option]
+    (Instruction.cycles (Wait { pin = Pin.of_int_exn 0; bank = Uio; condition = Falling }))
+    ~expect:None
 ;;

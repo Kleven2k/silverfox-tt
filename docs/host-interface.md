@@ -1,83 +1,117 @@
-# Proposed host interface
+# Silverfox Host Interface
 
-Status: host protocol proposal. Writable memory and execution control are
-implemented as `Programmable_core`, with a synchronous internal interface
-and Hardcaml tests. `Host_bridge` (`hardcaml/src/host_bridge.ml`) is the
-current TT top level in `src/project.v`: a crude byte-wide bus on `uio`,
-strobed via `ui_in[1]`, that loads instructions, restarts, and reads state
-back entirely through pins with no RTL regeneration in between -- the
-milestone this document originally set out below. It is not the SPI
-transport and pin mapping this document specifies; those still need to
-replace it. Tests remain in the devcontainer.
+**Version:** 0.3  
+**Status:** Draft / living specification  
+**Host transport:** 4-wire SPI slave  
+**SPI mode:** Mode 0 (`CPOL=0`, `CPHA=0`)  
+**System clock:** 40 MHz (the demo board's 120 MHz divided by 3)  
+**Maximum SCLK:** f_clk / 16 (2.5 MHz at 40 MHz)  
+**Program memory:** 64 × 16-bit instructions
 
-## First milestone
+---
 
-Use a fixed SPI peripheral for host control, separate from the programmable
-protocol engine. The host can stop execution, read/write 32 instruction
-words, restart at address zero, and inspect PC/X/Y. A small fixed loader
-remains usable even if the loaded program is wrong or stuck in WAIT.
+## 1. Overview
 
-Start with one received byte followed by HALT, then read X. Reading X from
-a continuously running receiver is not a reliable byte-delivery interface:
-it may be partway through the next byte. A receive mailbox with valid/ack
-and overrun reporting is a later milestone, as is a transmit mailbox.
+The Silverfox host interface provides a control and debug path between an external host and the Silverfox protocol-emulator core.
 
-## Pin allocation
+The host interface is intentionally separate from the Silverfox ISA. Protocol programs execute using the architectural state and instructions defined by `isa.md`; the host interface is used to:
 
-| TT pin | Proposed use | Owner |
-| --- | --- | --- |
-| `clk` | Main clock; must run during loading | Host/board |
-| `rst_n` | Reset core, instruction memory, and host interface | Host/board |
-| `ena` | Tiny Tapeout design selection | TT infrastructure |
-| `ui_in[0]` | Existing UART RX | Protocol engine |
-| `ui_in[3:1]` | Available protocol inputs | Protocol engine |
-| `ui_in[4]` | `HOST_CS_N` | Host interface |
-| `ui_in[5]` | `HOST_SCLK` | Host interface |
-| `ui_in[6]` | `HOST_MOSI` | Host interface |
-| `ui_in[7]` | Available protocol input | Protocol engine |
-| `uo_out[0]` | Existing UART TX | Protocol engine |
-| `uo_out[1]` | `HOST_MISO` | Host interface |
-| `uo_out[7:2]` | Available protocol outputs | Protocol engine |
-| `uio[7:0]` | Available bidirectional protocol pins | Protocol engine |
+- stop execution safely;
+- restart the CPU, or resume it where it stopped;
+- write program memory;
+- read program memory back;
+- inspect execution status;
+- read and write architectural state, which gives programs a data path
+  to and from the host.
 
-The host occupies three inputs and one output; it consumes no bidirectional
-pins. Existing UART RX/TX wiring is preserved. SPI and I2C emulation can
-later use `uio`, including output-enable control for open-drain operation.
+The initial implementation uses a 4-wire SPI slave.
 
-MISO is a dedicated output, driven low when deselected; it is not a
-tri-state bus connection. Connect it to a dedicated host input. This pin
-allocation requires custom wiring rather than a standard SPI Pmod.
-[Tiny Tapeout recommends common pinouts but permits custom allocations.](https://www.tinytapeout.com/specs/pinouts/)
+The host interface does not provide a separate HALT-status output pin. Execution status is read through the SPI `STATUS` command.
 
-The wrapper owns host pins permanently. Protocol instructions must not
-write MISO or change the host pin mapping. The current parallel `MOV`
-reads all of `ui_in`; when implementing this interface, mask host inputs
-out of that source (`ui_in & 0x8f`) and document this ISA behavior change.
-Do not silently feed host traffic into protocol data.
+---
 
-## Clocking and serial framing
+## 2. Physical interface
 
-Use SPI mode 0: SCLK idles low, input bits are sampled on rising edges,
-and output bits change following falling edges. Bytes are MSB first;
+The host interface uses four SPI signals:
+
+```text
+SCLK
+CS_N
+MOSI
+MISO
+```
+
+The existing Tiny Tapeout pin allocation is retained.
+
+No additional pin is allocated for HALT or other CPU status.
+
+### 2.1 SPI mode
+
+The slave uses SPI mode 0:
+
+```text
+CPOL = 0
+CPHA = 0
+```
+
+Therefore:
+
+- `SCLK` is low while idle;
+- the master changes MOSI on falling edges;
+- the slave samples MOSI on rising edges;
+- MISO is prepared so that the master samples it on rising edges.
+
+### 2.2 SPI clock frequency
+
+The whole host interface runs in the main `clk` domain. `SCLK` is not used
+as a clock: `CS_N`, `SCLK` and `MOSI` are synchronized into the `clk`
+domain like any other input, and the wrapper detects `SCLK` edges itself.
+`SCLK` must therefore be much slower than `clk`.
+
+Timing requirements, in main-clock periods:
+
+- each `SCLK` high interval and each low interval lasts at least 8 periods;
+- `CS_N` is low for at least 8 periods before the first rising `SCLK` edge;
+- `CS_N` stays low for at least 8 periods after the final falling edge;
+- `CS_N` is high for at least 8 periods between transactions.
+
+This gives a maximum `SCLK` of `f_clk / 16`:
+
+```text
+system clock 40 MHz  ->  SCLK <= 2.5 MHz, 50% duty cycle
+```
+
+The system clock is 40 MHz. The demo board makes its clock by dividing
+120 MHz by an integer, so the choices are 60, 40, 30 MHz and lower. 60 MHz
+met timing with only about 1 ns of setup slack in the slow corner, and a
+later update of the Tiny Tapeout flow (with unchanged RTL) turned that into
+a violation. At 40 MHz the slack was about 7 ns, enough to absorb tool
+updates and the rest of the host interface (see decisions.md, 27-12-2026).
+The host must also meet MOSI setup/hold timing around the rising `SCLK`
+edge.
+
+These are design limits to verify in simulation and timing analysis, not
+measured silicon capabilities.
+
+---
+
+## 3. Frame format
+
+Every host transaction consists of one fixed-length frame:
+
+```text
+7 bytes
+```
+
+The fixed frame size simplifies the SPI state machine and host software.
+
+### 3.1 Byte layout
+
+One `CS_N` assertion transfers seven bytes. Bytes are sent MSB first;
 16-bit values send their high byte first.
 
-Implement the entire host interface in the main `clk` domain. Synchronize
-CS, SCLK, and MOSI before edge detection; do not clock registers directly
-from HOST_SCLK. Account for the synchronizer/edge-detector latency when
-sampling MOSI and presenting MISO. Protocol RX synchronization is separate.
-
-For the initial implementation, require each SCLK high and low interval,
-CS setup before the first rising edge, and CS high between transactions
-to last at least eight main-clock periods. Hold CS low for at least eight
-main-clock periods after the final falling edge. At a 25 MHz main clock,
-use a host SCLK of 1 MHz or slower with a 50% duty cycle. These are proposed
-timing limits to verify in simulation and timing analysis, not measured
-silicon capabilities. The host must also meet MOSI setup/hold timing.
-
-One CS assertion transfers seven bytes:
-
-| Byte index | Host sends on MOSI | Chip sends on MISO |
-| --- | --- | --- |
+| Byte | Host sends on MOSI | Chip sends on MISO |
+|---|---|---|
 | 0 | Command | Zero |
 | 1 | Address | Zero |
 | 2 | Data high | Zero |
@@ -86,136 +120,500 @@ One CS assertion transfers seven bytes:
 | 5 | Zero | Response high |
 | 6 | Zero | Response low |
 
-Execute the command once when byte 3 has been received and validated.
-Capture the response at that point and hold it stable while serializing
-bytes 4-6. This allows coherent reads even if execution continues.
+### 3.2 When a command takes effect
 
-Deasserting CS before byte 3 completes discards the partial command.
-Deasserting it afterwards does not undo an executed command. Ignore extra
-clocks after byte 6 until CS is deasserted. Do not automatically repeat a
-command whose response was interrupted; query status/readback first.
+- The command executes once, when byte 3 has been received and validated.
+- The response is captured at that point and held stable while bytes 4-6
+  are shifted out, so a read is coherent even if execution continues.
+- Deasserting `CS_N` before byte 3 completes discards the partial command.
+- Deasserting `CS_N` after byte 3 does not undo an executed command.
+- Extra `SCLK` edges after byte 6 are ignored until `CS_N` is deasserted.
+- A command whose response was interrupted must not be repeated
+  automatically; the host should check `STATUS` first.
 
-## Commands
+### 3.3 Reserved fields and MISO
 
-| Code | Command | Address/data | Response |
-| --- | --- | --- | --- |
-| `0x00` | STATUS | Address and data zero | Status word |
-| `0x01` | HALT | Address and data zero | Zero |
-| `0x02` | RESTART | Address and data zero | Zero |
-| `0x10` | WRITE_INSTR | Address 0-31; data is instruction word | Zero |
-| `0x11` | READ_INSTR | Address 0-31; data zero | Instruction word |
-| `0x20` | READ_STATE | Address selects register; data zero | Register value |
+Unused request fields (address or data that a command does not use) must
+be sent as zero. A nonzero reserved field is rejected with result code
+`0x04` (see section 4).
 
-Result codes: `0x00` success, `0x01` unknown command, `0x02` invalid
-address, `0x03` core must be halted, `0x04` invalid reserved field.
-Reject invalid commands without side effects; return zero response data.
-Validate command, then address, then reserved fields, then running state.
-Never truncate out-of-range instruction addresses into the valid range.
+`MISO` is a dedicated output, driven low when `CS_N` is high; it is not a
+tri-state bus connection. Connect it to a dedicated host input.
 
-STATUS bits: bit 0 is RUNNING, bit 1 is HALTED_BY_INSTRUCTION; all other
-bits are zero. HALT clears both bits; executing the ISA's HALT sets bit 1
-and clears bit 0. WAIT leaves RUNNING set. Reset and RESTART clear bit 1.
+---
 
-READ_STATE selectors: 0 = PC, 1 = X, 2 = Y, 3 = TX. Zero-extend each value
-to 16 bits. State reads are permitted while running and return a snapshot
-of the registers immediately before the command's execution edge. This
-is for inspection, not a streaming receive-data guarantee.
+## 4. Response and result codes
 
-Instruction reads/writes and RESTART require a halted core. HALT is legal
-in either state and acknowledges only after execution is stopped. A host
-HALT takes priority over instruction execution on the edge it is accepted,
-including when the core is stalled in WAIT. No instruction retires on that
-edge. Normal pin values are held when halted.
+Each command returns a response within the fixed 7-byte transaction format.
 
-RESTART preserves instruction memory, sets PC/X/Y to zero, sets TX high
-(UART idle), and sets RUNNING. The first instruction executes on the next
-main-clock edge. This is a defined restart, not resume-from-current-PC.
+The response includes a result code indicating whether the request was accepted.
 
-## Memory and reset behavior
+| Code | Meaning |
+|---|---|
+| `0x00` | Success |
+| `0x01` | Unknown command |
+| `0x02` | Invalid address |
+| `0x03` | CPU must be stopped (held) for this command |
+| `0x04` | Invalid reserved field |
 
-Start with a 32 x 16-bit register-based memory with combinational read.
-This preserves the current one-instruction-per-cycle fetch behavior.
-Measure its area before increasing depth or replacing it with a memory
-macro; a synchronous memory would require a separate fetch/timing design.
+Rules:
 
-Reset halts the core, clears PC/X/Y, sets TX high, and fills instruction
-memory with HALT (`0xe000`). All bidirectional output enables clear to zero;
-unused dedicated outputs and MISO clear to zero. Reset therefore destroys
-the loaded program. Use RESTART, not reset, to run it again. Resetting TX
-high intentionally changes the current reset-to-zero behavior.
+- A rejected command has no side effects, and its response data is zero.
+- Checks are made in this order: command, then address, then reserved
+  fields, then CPU state. The first failing check gives the result code.
+- An out-of-range address is never truncated into the valid range.
 
-A shorter replacement program must explicitly fill its unused tail with
-HALT: HALT and RESTART do not erase an older program. The host helper should
-always write and verify all 32 words.
+---
 
-When `ena` is low, halt execution, release bidirectional outputs, and
-discard the host parser state; preserve instruction memory and core
-registers. After re-enabling, require CS high before accepting a new frame,
-and require explicit RESTART before execution. Initialize host input
-synchronizers to CS high/SCLK low/MOSI low on reset and use the same
-CS-high rearm rule after reset. Reset takes priority over every operation.
+## 5. CPU execution control
 
-## Loading example
+The wrapper provides a `hold` control to the CPU.
 
-1. Assert and release reset with CS high and the main clock running.
-2. Issue HALT: `01 00 00 00 00 00 00`; check result byte 4 is zero.
-3. Write `SET TX, 1` at address 0: `10 00 00 01 00 00 00`.
-4. Write HALT at addresses 1-31; for address 1: `10 01 e0 00 00 00 00`.
-5. Read address 0: `11 00 00 00 00 00 00`; expect response bytes
-   4-6 to be `00 00 01`. Verify the remaining words too.
-6. Issue RESTART: `02 00 00 00 00 00 00`. Poll STATUS until RUNNING clears
-   and HALTED_BY_INSTRUCTION is set. Read TX using READ_STATE selector 3.
-7. Load a second program through the same pins, without reset or RTL
-   regeneration, and verify its different behavior.
+`hold` pauses CPU execution without modifying program memory.
 
-For a useful end-to-end RX demonstration, load a one-byte UART receiver
-that ends in HALT rather than looping. Send a byte on RX, poll STATUS for
-HALTED_BY_INSTRUCTION, and read X using `20 01 00 00 00 00 00`. Check every
-result code and use bounded host-side polling timeouts.
+Conceptually:
 
-## Implementation order and acceptance checks
+```text
+paused = prog_we | hold
+```
 
-The first step below is implemented in `hardcaml/src/programmable_core.ml`.
-Its `halt`, `restart`, and `write_enable` inputs are one-cycle strobes in
-the main clock domain. `address` is an eight-bit host instruction address;
-the core uses PC for memory reads while running. `read_valid` qualifies
-instruction readback, which is zero while running, disabled, reset, or
-addressed out of range. PC/X/Y/TX are continuous state outputs for a future
-command decoder to snapshot.
+Normal instruction fetch/execution and DELAY progress are both paused while `paused` is asserted.
 
-`write_accepted` and `restart_accepted` are combinational acceptance
-conditions for the upcoming edge, not registered acknowledgements. HALT
-wins over write/restart. Simultaneous write and restart requests reject
-both. Requests to restart while running are ignored without interrupting
-normal execution. The future SPI decoder will turn rejected commands into
-the result codes above. This internal interface does not yet synchronize
-external pins, mask host pins from MOV, or provide protocol pin routing.
+`hold` is set by chip reset: after reset the CPU is stopped, and it does
+nothing until the host issues `RESTART`. `STATUS` therefore reports "held"
+straight after reset, before any program has been loaded.
 
-`Isa.execute` supplies a shared decoder for both this module and the ROM
-demos. The ROM demos retain their previous reset and automatic execution
-behavior. Use `Programmable_core` for the proposed halt-on-reset and
-TX-idle-high behavior; it is not yet wired into the TT top level.
+### 5.1 STOP
 
-1. Separate the TT wrapper from the execution core. Add explicit
-   halt/restart/state ports and writable instruction memory. Test those
-   ports in Hardcaml before introducing SPI transport. Done, plus a crude
-   interim transport (`Host_bridge`, a strobed byte-wide bus on `uio`,
-   not SPI) wired into the TT top level to prove pin-driven reprogramming
-   end to end while step 2 is still open.
-2. Add the synchronized SPI parser, command decoder, and response snapshot.
-   Test arbitrary SCLK phase relative to `clk`, partial requests, invalid
-   commands/addresses, repeated HALT, reset, and disable/re-enable.
-3. Add a host helper that pads to 32 words, loads, verifies, and starts a
-   program. Test instruction writes being rejected while running and HALT
-   interrupting WAIT. Confirm loading never toggles protocol outputs.
-4. In one simulation of one generated RTL design, load and run two distinct
-   programs, then load a one-byte RX program and retrieve X through MISO.
-   Use only production pins for these assertions, not generated net names.
-5. Run synthesis with the writable memory and host interface present, using
-   the competition's CMOS5L flow. Record area and timing before adding
-   larger memory, streaming mailboxes, or further ISA features.
+`STOP` asserts:
 
-Deferred: burst loading, checksums, FIFOs, continuous RX/TX delivery,
-breakpoints, resume, and wider program memory. The seven-byte transaction
-format and pin allocation should be settled before writing the SPI RTL;
-the timing limits must be validated with that implementation.
+```text
+hold = 1
+```
+
+The CPU remains in its current architectural state.
+
+While stopped:
+
+- `PC` does not advance;
+- instructions do not execute;
+- a DELAY countdown does not advance;
+- illegal instructions do not trap;
+- protocol output registers retain their current values;
+- program memory may be written or read by the host.
+
+`STOP` does not reset the CPU.
+
+### 5.2 RESTART
+
+`RESTART` performs a CPU-only restart and resumes execution.
+
+Its required sequence is:
+
+```text
+1. CPU is held.
+2. Pulse cpu_reset.
+3. Release hold.
+```
+
+The CPU restarts from its architectural reset state, including:
+
+```text
+PC = 0
+X = 0
+Y = 0
+C = 0
+```
+
+Program memory is preserved.
+
+`RESTART` is the normal command used after loading a program.
+
+### 5.3 Recommended program-loading sequence
+
+The host should load a program using:
+
+```text
+STOP
+WRITE_INSTR × required words
+optional READ_INSTR verification
+RESTART
+```
+
+For a complete 64-word image:
+
+```text
+STOP
+WRITE_INSTR × 64
+READ_INSTR × 64       optional verification
+RESTART
+```
+
+The CPU must never execute a partially loaded program during this sequence.
+
+### 5.4 RESUME
+
+`RESUME` releases hold **without** resetting the CPU, so a stopped program
+continues from where it stopped, with whatever state the host has written
+meanwhile (see `WRITE_STATE`, section 8.1).
+
+- `RESUME` is accepted only while the CPU is held; otherwise it is rejected
+  with result code `0x03`.
+- If the CPU had halted on a `HALT` instruction (`HALT_STATUS = 01`),
+  `RESUME` also clears that halt and continues at `PC + 1`, the instruction
+  after the `HALT`. A program can therefore use `HALT` to mean "yield to the
+  host": stop, let the host read or write state, then continue.
+- An illegal-instruction trap (`HALT_STATUS = 10`) is a fault, not a pause.
+  `RESUME` does not clear it: the CPU stays halted on the illegal word.
+  Use `RESTART` to recover.
+
+`RESUME` and `RESTART` differ only in whether the CPU state is cleared:
+
+| Command | Hold | CPU state | Continues at |
+|---|---|---|---|
+| `RESTART` | released | cleared (PC = 0, X = Y = C = 0, ...) | address 0 |
+| `RESUME` | released | kept | current PC, or PC + 1 after a `HALT` |
+
+---
+
+## 6. Program-memory host access
+
+Silverfox contains 64 words of 16-bit program memory.
+
+The host can write and read these words while execution is held.
+
+### 6.1 WRITE_INSTR
+
+`WRITE_INSTR` writes one 16-bit program word.
+
+Request information includes:
+
+```text
+address : 6 bits
+word    : 16 bits
+```
+
+Valid addresses are:
+
+```text
+0..63
+```
+
+The wrapper generates the existing CPU program-write interface:
+
+```text
+prog_we
+prog_addr
+prog_data
+```
+
+A write must not cause CPU execution to advance.
+
+`WRITE_INSTR` is accepted only while the CPU is held. Otherwise it is
+rejected with result code `0x03` and memory is unchanged, so a running
+program can never be modified in the middle of execution.
+
+### 6.2 READ_INSTR
+
+`READ_INSTR` reads one 16-bit program-memory word.
+
+No second program-memory read port is required.
+
+While `hold` is asserted, the program-memory read address is selected from the host address:
+
+```text
+read_addr =
+    if hold
+    then host_addr
+    else pc
+```
+
+Thus the existing combinational fetch read port is shared between the CPU and host.
+
+`READ_INSTR` is intended primarily for verifying a program image after loading it.
+
+`READ_INSTR` is accepted only while the CPU is held, because the shared
+read port belongs to the PC while the CPU runs. Otherwise it is rejected
+with result code `0x03` and returns zero.
+
+---
+
+## 7. STATUS
+
+`STATUS` returns the current execution status of the CPU.
+
+No dedicated HALT-status output pin exists.
+
+The 16-bit status word:
+
+| Bits | Field | Meaning |
+|---|---|---|
+| 1:0 | `HALT_STATUS` | Same encoding as the CPU's `halt_status`: `00` running, `01` HALT instruction, `10` illegal instruction (`11` is never returned) |
+| 2 | `HELD` | 1 while the host holds the CPU (`STOP`, or after chip reset) |
+| 7:3 | zero | Reserved |
+| 13:8 | `PC` | Current program counter |
+| 15:14 | zero | Reserved |
+
+`HELD` and `HALT_STATUS` are independent, so host software can tell apart:
+
+- stopped by the host: `HELD = 1`;
+- halted by the program: `HELD = 0`, `HALT_STATUS = 01`;
+- trapped on an illegal instruction: `HELD = 0`, `HALT_STATUS = 10`, and
+  `PC` points at the illegal word, which `READ_INSTR` can read after `STOP`.
+
+A CPU that was halted and is then stopped reports both, for example
+`HELD = 1`, `HALT_STATUS = 01`.
+
+---
+
+## 8. READ_STATE
+
+`READ_STATE` allows the host to inspect architectural CPU state.
+
+The address byte selects the register:
+
+| Selector | Register |
+|---|---|
+| `0` | `X` |
+| `1` | `Y` |
+| `2` | `C` |
+| `3` | `PINS_OUT` |
+| `4` | `PINS_OE` |
+| `5` | `UO_OUT` |
+
+Any other selector is rejected with result code `0x02`. The 8-bit value is
+zero-extended to 16 bits. `PC` and halt status are read with `STATUS`.
+
+`READ_STATE` is allowed while the CPU runs. It returns the register's
+value immediately before the command's execution edge: a snapshot for
+inspection, not a guaranteed way to stream data out of a running program.
+
+### 8.1 WRITE_STATE
+
+`WRITE_STATE` writes one architectural register. It uses the same selectors
+as `READ_STATE` (0-5). The value is the low data byte; the high data byte
+must be zero.
+
+- `WRITE_STATE` is accepted only while the CPU is held; otherwise it is
+  rejected with result code `0x03`.
+- A selector above 5 is rejected with `0x02`; a nonzero high data byte with
+  `0x04`.
+- Writing `PINS_OUT`, `PINS_OE` or `UO_OUT` changes the pins immediately,
+  as the same write by a program would.
+
+### 8.2 Host data path
+
+`READ_STATE`, `WRITE_STATE`, `HALT` and `RESUME` together let a program
+exchange data with the host one byte at a time, without a mailbox. The
+program uses `HALT` as its synchronization point:
+
+```text
+host -> chip (for example, bytes for UART TX):
+
+  program:  loop:  ... send X ...
+                   HALT              ; "ready for the next byte"
+                   JMP loop
+  host:     poll STATUS until HALT_STATUS = 01
+            STOP
+            WRITE_STATE X = next byte
+            RESUME                   ; continues after the HALT
+```
+
+```text
+chip -> host (for example, bytes from UART RX):
+
+  program:  loop:  ... receive a byte into X ...
+                   HALT              ; "a byte is ready"
+                   JMP loop
+  host:     poll STATUS until HALT_STATUS = 01
+            READ_STATE X
+            STOP
+            RESUME                   ; receive the next byte
+```
+
+The program is stopped while the host exchanges each byte, so this suits
+protocols where the chip controls the timing (UART TX, SPI or I2C
+controller). For a receiver that cannot pause the sender, bytes that arrive
+while the program waits for the host are lost; a mailbox or FIFO is a
+possible future extension (section 15).
+
+---
+
+## 9. Pin ownership and masking
+
+Some Tiny Tapeout pins are owned by the host wrapper rather than by Silverfox protocol programs.
+
+### 9.1 Input masking
+
+The following input bits are reserved for the host interface:
+
+```text
+ui_in[6:4]
+```
+
+These physical values must not be visible to Silverfox programs.
+
+Before the input bank reaches the CPU, reserved host bits are masked to 0:
+the CPU sees `ui_in & 0x8F`.
+
+The CPU therefore cannot use `WAIT`, `IN`, `MOV`, or `JMP If_pin` to inspect host-interface activity on these bits.
+
+### 9.2 Output ownership
+
+The wrapper owns:
+
+```text
+uo[1]
+```
+
+The physical `uo[1]` output is driven by the wrapper and not directly by the CPU's `UO_OUT[1]` architectural state.
+
+Writes by Silverfox instructions to architectural `UO_OUT[1]` must not override the wrapper's physical output.
+
+Other unreserved output bits continue to reflect Silverfox architectural state normally.
+
+---
+
+## 10. Reset and STOP pin behavior
+
+Architectural reset values remain unchanged:
+
+```text
+PINS_OUT = 0
+PINS_OE  = 0
+UO_OUT   = 0
+```
+
+The wrapper does not force UART-like protocol outputs to an idle-high value during reset.
+
+For example, if a protocol assigns a UART TX signal to an output-only Silverfox pin, that signal may physically be low immediately after reset.
+
+The protocol program is responsible for establishing its required idle pin state as part of initialization.
+
+While `STOP` / `hold` is asserted:
+
+```text
+PINS_OUT holds
+PINS_OE  holds
+UO_OUT   holds
+```
+
+Thus entering host programming mode does not itself toggle protocol outputs.
+
+---
+
+## 11. Input synchronization
+
+External protocol inputs must be synchronized before they are presented to the Silverfox CPU.
+
+The wrapper uses the defined synchronizer stage between physical Tiny Tapeout inputs and the CPU's:
+
+```text
+ui_in
+uio_in
+```
+
+The synchronizer adds latency between a physical input transition and the value observed by an instruction.
+
+The synchronizer depth and the resulting latency in cycles are fixed when
+the wrapper is implemented, and must be recorded here then. Not yet
+frozen.
+
+The host pins (`CS_N`, `SCLK`, `MOSI`) have their own synchronizers,
+separate from the protocol-input path. They reset to `CS_N` high, `SCLK`
+low, `MOSI` low. After reset, the wrapper accepts a new frame only once
+`CS_N` has been seen high.
+
+Silverfox edge detection operates on the synchronized CPU-side samples, not directly on asynchronous pad values.
+
+`prev_ui` and `prev_uio` continue sampling synchronized inputs while the CPU is held by the host. Therefore a WAIT executed after a host pause compares against recent synchronized input history rather than the input value that existed before the pause.
+
+---
+
+## 12. Command summary
+
+| Code | Command | Address / data | Response |
+|---|---|---|---|
+| `0x00` | `STATUS` | zero / zero | Status word |
+| `0x01` | `STOP` | zero / zero | Zero |
+| `0x02` | `RESTART` | zero / zero | Zero |
+| `0x03` | `RESUME` | zero / zero | Zero |
+| `0x10` | `WRITE_INSTR` | 0-63 / instruction word | Zero |
+| `0x11` | `READ_INSTR` | 0-63 / zero | Instruction word |
+| `0x20` | `READ_STATE` | selector / zero | Register value, zero-extended to 16 bits |
+| `0x21` | `WRITE_STATE` | selector / value in the low byte | Zero |
+
+The codes are the same as in the previous host-interface proposal; `STOP`
+takes the code of the previous `HALT` command, and the address range grows
+from 0-31 to 0-63 with the larger program memory.
+
+---
+
+## 13. Required behavioral properties
+
+The wrapper and CPU integration must verify at least the following:
+
+1. `STOP` prevents PC advancement.
+2. `STOP` prevents SET/IN/OUT/MOV/JMP execution.
+3. `STOP` freezes `C_NZ_DEC` side effects.
+4. `STOP` freezes DELAY countdown.
+5. `STOP` suppresses illegal-instruction trapping until execution resumes.
+6. Protocol output registers do not change merely because program memory is being loaded.
+7. `WRITE_INSTR` modifies only the addressed program word.
+8. `READ_INSTR` returns the written word while held.
+9. `RESTART` resets CPU architectural state but preserves program memory.
+10. Reserved host input pins are not visible to protocol programs.
+11. The wrapper-owned output pin cannot be overridden by protocol software.
+12. SPI transactions obey the documented mode-0 timing and maximum clock frequency.
+13. After chip reset the CPU is held (`STATUS` reports `HELD = 1`) until `RESTART`.
+14. `WRITE_INSTR` and `READ_INSTR` are rejected with `0x03`, without side effects, while the CPU is not held.
+15. `READ_STATE` rejects selectors above 5 with `0x02`.
+16. `RESUME` releases hold without changing any CPU state, and is rejected with `0x03` while the CPU is not held.
+17. After a `HALT` instruction, `RESUME` continues at the instruction after the `HALT`.
+18. After an illegal-instruction trap, `RESUME` leaves the CPU halted on the illegal word.
+19. `WRITE_STATE` changes only the selected register, and is rejected with `0x03` while the CPU is not held, `0x02` for a selector above 5, and `0x04` for a nonzero high data byte.
+
+---
+
+## 14. Typical host flow
+
+A normal load-and-run transaction sequence is:
+
+```text
+power/reset
+
+STOP
+
+for address = 0..63:
+    WRITE_INSTR(address, program[address])
+
+for address = 0..63:
+    READ_INSTR(address)
+    verify returned word
+
+RESTART
+
+poll STATUS
+
+when HALT:
+    READ_STATE
+```
+
+To send or receive a stream of bytes, the program yields with `HALT`
+after each byte and the host continues it with `RESUME`, exchanging the
+byte with `WRITE_STATE` or `READ_STATE` in between (section 8.2).
+
+---
+
+## 15. Future extensions
+
+Possible future host-interface extensions include:
+
+- host-to-core mailbox;
+- core-to-host mailbox;
+- FIFO access, so a receiver does not lose bytes while the host is busy;
+- trace/debug state;
+- execution stepping;
+- breakpoint support.
+
+These are not part of host-interface v0.3.
