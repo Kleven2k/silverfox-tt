@@ -32,12 +32,23 @@ WRITE_INSTR = 0x10
 READ_INSTR = 0x11
 READ_STATE = 0x20
 WRITE_STATE = 0x21
+WRITE_OWNERS = 0x30
+READ_OWNERS = 0x31
+
+OWNER_UO = 0
+OWNER_UIO = 1
+
+NUM_CORES = 4
 
 OK = 0x00
 UNKNOWN_COMMAND = 0x01
 
 # READ_STATE / WRITE_STATE selectors (section 8).
 SEL_X = 0
+SEL_Y = 1
+SEL_C = 2
+SEL_PINS_OUT = 3
+SEL_PINS_OE = 4
 SEL_UO_OUT = 5
 
 # --- Instruction words (docs/isa.md) ---
@@ -47,6 +58,25 @@ MOV_UO_OUT_X = 0xBC00   # MOV UO_OUT, X
 WAIT_HIGH_UI0 = 0x2005  # WAIT HIGH, UI[0]
 MOV_X_UI_IN = 0xA003    # MOV X, UI_IN
 HALT = 0xE000
+
+
+def core_address(core, offset=0):
+    """Encode the core number and its local address."""
+    if not 0 <= core < NUM_CORES:
+        raise ValueError(f"Invalid core number: {core}")
+
+    if not 0 <= offset < 64:
+        raise ValueError(f"Invalid address offset: {offset}")
+
+    return (core << 6) | offset
+
+
+def set_uo_out(value):
+    """Encode SET UO_OUT, WRITE, immediate."""
+    if not 0 <= value <= 0xFF:
+        raise ValueError(f"Invalid immediate: {value}")
+
+    return 0x1400 | value
 
 
 def status_pc(status):
@@ -129,30 +159,105 @@ class Host:
         assert result == OK, f"command {cmd:#04x}: expected result 0x00, got {result:#04x}"
         return response
 
-    async def status(self):
-        return await self.command_ok(STATUS)
+    # --- Execution control ---
 
-    async def load_program(self, words):
+    async def stop(self, *, core=0):
+        response = await self.command_ok(
+            STOP, core_address(core)
+        )
+        assert response == 0
+
+    async def restart(self, *, core=0):
+        response = await self.command_ok(
+            RESTART, core_address(core)
+        )
+        assert response == 0
+
+    async def resume(self, *, core=0):
+        response = await self.command_ok(
+            RESUME, core_address(core)
+        )
+        assert response == 0
+
+    # --- Program memory access ---
+
+    async def load_program(self, words, *, core=0):
         for addr, word in enumerate(words):
-            await self.command_ok(WRITE_INSTR, addr, word)
+            response = await self.command_ok(
+                WRITE_INSTR,
+                core_address(core, addr),
+                word,
+            )
+            assert response == 0
 
-    async def verify_program(self, words):
+    async def verify_program(self, words, *, core=0):
         for addr, word in enumerate(words):
-            got = await self.command_ok(READ_INSTR, addr)
-            assert got == word, f"address {addr}: expected {word:#06x}, got {got:#06x}"
+            got = await self.command_ok(
+                READ_INSTR,
+                core_address(core, addr),
+            )
 
-    async def read_state(self, sel):
-        return await self.command_ok(READ_STATE, sel)
+            assert got == word, (
+                f"Core {core}, address {addr}: "
+                f"expected {word:#06x}, got {got:#06x}"
+            )
 
-    async def poll_halted(self, max_polls=16):
-        """Poll STATUS until the CPU halts on a HALT instruction."""
+    # --- Architectural state access ---
+
+    async def read_state(self, sel, *, core=0):
+        return await self.command_ok(
+            READ_STATE,
+            core_address(core, sel),
+        )
+
+    async def write_state(self, sel, data, *, core=0):
+        response = await self.command_ok(
+            WRITE_STATE,
+            core_address(core, sel),
+            data,
+        )
+        assert response == 0
+
+    # --- GPIO ownership access ---
+
+    async def write_owners(self, bank, owners):
+        response = await self.command_ok(
+            WRITE_OWNERS,
+            bank,
+            owners,
+        )
+        assert response == 0
+
+    async def read_owners(self, bank):
+        return await self.command_ok(
+            READ_OWNERS,
+            bank,
+        )
+
+    # --- Status ---
+
+    async def status(self, *, core=0):
+        return await self.command_ok(
+            STATUS,
+            core_address(core),
+        )
+
+    async def poll_halted(self, max_polls=16, *, core=0):
+        """Poll STATUS until the addressed CPU executes HALT."""
+
         for _ in range(max_polls):
-            status = await self.status()
+            status = await self.status(core=core)
             halt = status_halt(status)
+
             if halt == 0b01:
                 return status
-            assert halt == 0b00, f"CPU trapped or reserved halt status: {status:#06x}"
-        raise AssertionError("CPU did not halt")
+
+            assert halt == 0b00, (
+                f"Core {core}: illegal or reserved halt status: "
+                f"{status:#06x}"
+            )
+
+        raise AssertionError(f"Core {core} did not halt")
 
 
 async def start(dut, cs_n=1):
@@ -263,3 +368,130 @@ async def test_reset_with_cs_low(dut):
     # A genuine frame now works: the CPU runs into the reset HALT at address 0.
     await host.command_ok(RESTART)
     assert await host.poll_halted() == 0x0001
+
+
+@cocotb.test()
+async def test_four_core_execution(dut):
+    """Four independent CPUs share physical GPIO through
+    programmable ownership.
+
+    Every program waits for the same protocol input,
+    then continues independently to HALT.
+    """
+
+    host = await start(dut)
+
+    # --- Independent programs ---
+
+    patterns = [
+        (0x01, 0x10),  # Core 0
+        (0x20, 0x00),  # Core 1
+        (0x04, 0x40),  # Core 2
+        (0x08, 0x80),  # Core 3
+    ]
+
+    programs = [
+        [
+            set_uo_out(initial),
+            WAIT_HIGH_UI0,
+            set_uo_out(final),
+            HALT,
+        ]
+        for initial, final in patterns
+    ]
+
+    # --- Reset state ---
+
+    for core in range(NUM_CORES):
+        assert await host.status(core=core) == 0x0004
+
+    assert await host.read_owners(OWNER_UO) == 0
+    assert await host.read_owners(OWNER_UIO) == 0
+
+    # --- Load all four program memories ---
+
+    for core, program in enumerate(programs):
+        await host.load_program(program, core=core)
+
+    # Verify AFTER all programs have been loaded,
+    # catching accidental sharing of program memory.
+
+    for core, program in enumerate(programs):
+        await host.verify_program(program, core=core)
+
+        assert await host.status(core=core) == 0x0004
+
+    assert host.uo_out() == 0, (
+        "Programming must not drive protocol outputs"
+    )
+
+    # --- Configure physical GPIO ownership ---
+
+    await host.write_owners(OWNER_UO, 0xE4E4)
+
+    assert await host.read_owners(OWNER_UO) == 0xE4E4
+    assert await host.read_owners(OWNER_UIO) == 0
+
+    # --- Start all four CPUs independently ---
+
+    for core in range(NUM_CORES):
+        await host.restart(core=core)
+
+    # UI[0] remains low.
+    # All four CPUs must be blocked at WAIT, address 1.
+
+    for core in range(NUM_CORES):
+        status = await host.status(core=core)
+
+        assert status_pc(status) == 1, (
+            f"Core {core} did not reach WAIT"
+        )
+
+        assert status_held(status) == 0
+        assert status_halt(status) == 0
+
+    # Each CPU contributes its own physical output.
+
+    assert host.uo_out() == 0x2D, (
+        f"Expected combined output 0x2D, "
+        f"got {host.uo_out():#04x}"
+    )
+
+    # --- Release the shared WAIT condition ---
+
+    host.protocol_ui = 0x01
+    host.drive(1, 0, 0)
+
+    # Allow synchronization, WAIT release, SET and HALT.
+    await host.cycles(16)
+
+    # --- Verify independent completion ---
+
+    for core in range(NUM_CORES):
+        status = await host.poll_halted(core=core)
+
+        assert status_pc(status) == 3
+        assert status_held(status) == 0
+        assert status_halt(status) == 0b01
+
+        expected = patterns[core][1]
+
+        actual = await host.read_state(
+            SEL_UO_OUT,
+            core=core,
+        )
+
+        assert actual == expected, (
+            f"Core {core}: expected UO_OUT={expected:#04x}, "
+            f"got {actual:#04x}"
+        )
+
+    # --- Verify final physical GPIO routing ---
+
+    assert host.uo_out() == 0xD0, (
+        f"Expected combined output 0xD0, "
+        f"got {host.uo_out():#04x}"
+    )
+
+    assert int(dut.uio_oe.value) == 0
+    
