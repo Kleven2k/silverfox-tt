@@ -15,6 +15,27 @@ let assemble_words_exn items =
   |> encode_all
 ;;
 
+let expect_budget_error items ~message =
+  match Asm.assemble items with 
+  | Ok instructions ->
+    raise_s
+      [%message
+        "Expected assembly to fail"
+        (message : string)
+        (List.length instructions : int)]
+
+  | Error error ->
+    let actual = Error.to_string_hum error in
+
+    if not (String.is_substring actual ~substring:message)
+    then
+      raise_s
+        [%message
+          "Unexpected assembly error"
+          (message : string)
+          (actual : string)]
+;;
+
 let nop_word =
   Isa.Instruction.encode
   (Isa.Instruction.Sys Isa.Sys.Nop)
@@ -342,4 +363,285 @@ let%test_unit "asm: labelled loop executes correctly" =
   Lockstep.run_exn
     ~cycles:10
     program
+;;
+
+(* ========================================================= *)
+(* Cycle budget tests                                        *)
+(* ========================================================= *)
+
+let%test_unit "budget: matching budget consumes no words" =
+  let open Asm in
+
+  let make_program directives =
+    [ jmp "start" ]
+    @ directives
+    @ [ label "start"
+      ; nop
+      ; delay 7
+      ; label "end"
+      ; halt
+      ]
+  in
+
+  let without_budget =
+    assemble (make_program [])
+    |> Or_error.ok_exn
+  in
+
+  let with_budget =
+    assemble
+      (make_program
+        [ budget
+            ~name:"fixed delay"
+            ~from:"start"
+            ~to_:"end"
+            ~cycles:8
+        ])
+    |> Or_error.ok_exn
+  in
+
+  [%test_result: int]
+    (List.length with_budget)
+    ~expect:4;
+
+  (* Budget directives must not change any encoded words,
+     including resolved jump targets. *)
+
+  [%test_result: int list]
+    (List.map with_budget ~f:Isa.Instruction.encode)
+    ~expect:
+      (List.map without_budget ~f:Isa.Instruction.encode)
+;;
+
+let%test_unit "budget: incorrect cycle count is rejected" =
+  let open Asm in
+
+  expect_budget_error
+    [ label "start"
+    ; nop
+    ; delay 7
+    ; label "end"
+
+    ; budget
+        ~name:"fixed delay"
+        ~from:"start"
+        ~to_:"end"
+        ~cycles:7
+
+    ; halt
+    ]
+    ~message:"budget 'fixed delay': 8 cycles, expected 7"
+;;
+
+let%test_unit "budget: WAIT inside range is rejected" =
+  let open Asm in
+
+  expect_budget_error
+    [ label "start"
+    ; wait_for
+        Isa.Wait.Condition.High
+        Isa.Input_bank.Ui
+        0
+    ; label "end"
+
+    ; budget
+        ~name:"wait"
+        ~from:"start"
+        ~to_:"end"
+        ~cycles:1
+
+    ; halt
+    ]
+    ~message:"budget 'wait': unbounded WAIT at address 0"
+;;
+
+let%test_unit "budget: HALT inside range is rejected" =
+  let open Asm in
+
+  expect_budget_error
+    [ label "start"
+    ; halt
+    ; label "end"
+
+    ; budget
+        ~name:"halt"
+        ~from:"start"
+        ~to_:"end"
+        ~cycles:1
+
+    ; nop
+    ]
+    ~message:"budget 'halt': unbounded HALT at address 0"
+;;
+
+let%test_unit "budget: final jump is permitted" =
+  let open Asm in
+
+  List.iter
+    [ jmp "start"
+    ; jmp_c_nz_dec "start"
+    ]
+    ~f:(fun jump ->
+
+      let instructions =
+        assemble
+          [ label "start"
+          ; delay 4
+          ; jump
+          ; label "end"
+
+          ; budget
+              ~name:"loop iteration"
+              ~from:"start"
+              ~to_:"end"
+              ~cycles:5
+
+          ; halt
+          ]
+        |> Or_error.ok_exn
+      in
+
+      [%test_result: int]
+        (List.length instructions)
+        ~expect:3)
+;;
+
+let%test_unit "budget: intermediate jump is rejected" =
+  let open Asm in
+
+  expect_budget_error
+    [ label "start"
+    ; jmp "end"
+    ; delay 4
+    ; label "end"
+
+    ; budget
+        ~name:"invalid path"
+        ~from:"start"
+        ~to_:"end"
+        ~cycles:5
+
+    ; halt
+    ]
+    ~message:"budget 'invalid path': jump inside range at address 0"
+;;
+
+let%test_unit "budget: intermediate concrete jump is rejected" =
+  let open Asm in
+
+  let concrete_jump =
+    instr
+      (Isa.Instruction.Jmp
+        (Isa.Jmp.Always
+          { target = Isa.Target.of_int_exn 2 }))
+  in
+
+  expect_budget_error
+    [ label "start"
+    ; concrete_jump
+    ; delay 4
+    ; label "end"
+
+    ; budget
+        ~name:"concrete jump"
+        ~from:"start"
+        ~to_:"end"
+        ~cycles:5
+
+    ; halt
+    ]
+    ~message:"budget 'concrete jump': jump inside range at address 0"
+;;
+
+let%test_unit "budget: unknown labels are rejected" =
+  let open Asm in
+
+  List.iter
+    [ ("missing", "end")
+    ; ("start", "missing")
+    ]
+    ~f:(fun (from, to_) ->
+
+      expect_budget_error
+        [ label "start"
+        ; nop
+        ; label "end"
+
+        ; budget
+            ~name:"unknown"
+            ~from
+            ~to_
+            ~cycles:1
+
+        ; halt
+        ]
+        ~message:"budget 'unknown': unknown label 'missing'")
+;;
+
+let%test_unit "budget: empty range is rejected" =
+  let open Asm in
+
+  expect_budget_error
+    [ label "start"
+    ; label "end"
+
+    ; budget
+        ~name:"empty"
+        ~from:"start"
+        ~to_:"end"
+        ~cycles:0
+
+    ; halt
+    ]
+    ~message:"budget 'empty': empty or reversed range (0 to 0)"
+;;
+
+let%test_unit "budget: reversed range is rejected" =
+  let open Asm in
+
+  expect_budget_error
+    [ label "start"
+    ; nop
+    ; label "end"
+
+    ; budget
+        ~name:"reversed"
+        ~from:"end"
+        ~to_:"start"
+        ~cycles:1
+
+    ; halt
+    ]
+    ~message:"budget 'reversed': empty or reversed range (1 to 0)"
+;;
+
+let%test_unit "budget: all declared budgets are checked" =
+  let open Asm in
+
+  expect_budget_error
+    [ label "start"
+    ; nop
+    ; label "middle"
+    ; delay 4
+    ; label "end"
+
+    (* First budget is valid. *)
+
+    ; budget
+        ~name:"first"
+        ~from:"start"
+        ~to_:"middle"
+        ~cycles:1
+
+    (* Second budget is invalid. *)
+
+    ; budget
+        ~name:"second"
+        ~from:"middle"
+        ~to_:"end"
+        ~cycles:5
+
+    ; halt
+    ]
+    ~message:"budget 'second': 4 cycles, expected 5"
 ;;

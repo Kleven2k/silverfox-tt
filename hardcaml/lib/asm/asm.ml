@@ -11,6 +11,12 @@ type item =
       { make : Isa.Target.t -> Isa.Jmp.t 
       ; target : string
       }
+  | Budget of
+      { name : string
+      ; from : string
+      ; to_ : string
+      ; cycles : int
+      }
 
 (* ================================= *)
 (* Basic helpers                     *)
@@ -22,6 +28,10 @@ let label name =
 
 let instr instruction =
   Instr instruction
+;;
+
+let budget ~name ~from ~to_ ~cycles =
+  Budget { name; from; to_; cycles }
 ;;
 
 (* ================================= *)
@@ -192,10 +202,11 @@ let halt =
 
 (* Every instruction occupies one program-memory word.
 
-   Labels occupy no memory. Their address is the address
-   of the next instruction.
+   Labels and budgets occupy no memory.
 
-   Returns the label table and total number of words.
+   A label's address is the address of the next instruction.
+
+   Returns the label table and total number of words. 
 *)
 
 let collect_labels items =
@@ -204,7 +215,6 @@ let collect_labels items =
       Ok (labels, address)
 
     | Label name :: rest ->
-
       if Map.mem labels name
       then 
         Or_error.errorf "duplicate label: %s" name
@@ -216,6 +226,9 @@ let collect_labels items =
         in 
 
         loop address labels rest 
+
+    | Budget _ :: rest ->
+      loop address labels rest
 
     | Instr _ :: rest 
     | Jump _ :: rest ->
@@ -258,7 +271,7 @@ let validate_layout labels words =
 (* Second pass: resolve symbolic jumps                       *)
 (* ========================================================= *)
 
-(* Labels are discarded.
+(* Labels and budgets are discarded.
 
    Ordinary instructions pass through unchanged.
 
@@ -271,7 +284,8 @@ let resolve_instructions labels items =
     | [] ->
       Ok (List.rev instructions)
 
-    | Label _ :: rest ->
+    | Label _ :: rest
+    | Budget _ :: rest ->
       loop instructions rest 
 
     | Instr instruction :: rest ->
@@ -303,6 +317,131 @@ let resolve_instructions labels items =
 ;;
 
 (* ========================================================= *)
+(* Validate cycle budgets                                    *)
+(* ========================================================= *)
+
+(* A budget describes a deterministic instruction range
+   [from_addr, to_addr].
+   
+   Every instruction must have a known cycle cost.
+   
+   A jump is permitted only as the final instruction,
+   allowing the budget to describe one iteration of a loop.
+   
+   Budgets consume no program-memory words. *)
+
+let check_budgets labels items instructions =
+  let program = Array.of_list instructions in
+
+  let check_budget ~name ~from ~to_ ~cycles =
+    match Map.find labels from, Map.find labels to_ with 
+    | None, _ ->
+      Or_error.errorf
+        "budget '%s': unknown label '%s'"
+        name
+        from
+
+    | _, None ->
+      Or_error.errorf
+        "budget '%s': unknown label '%s'"
+        name
+        to_
+
+    | Some from_addr, Some to_addr ->
+
+      if from_addr >= to_addr
+      then
+        Or_error.errorf
+          "budget '%s': empty or reversed range (%d to %d)"
+          name
+          from_addr
+          to_addr
+      else
+
+        (* Walk the resolved instructions in address order. *)
+
+        let rec sum address total =
+
+          if address = to_addr
+          then (
+
+            (* The upper boundary is exclusive. *)
+
+            if total = cycles
+            then Ok ()
+            else
+              Or_error.errorf
+                "budget '%s': %d cycles, expected %d"
+                name
+                total
+                cycles
+
+          )
+            else (
+
+              let instruction = program.(address) in
+
+              match Isa.Instruction.cycles instruction with 
+              | None ->
+
+                let instruction_name =
+                  match instruction with 
+                  | Isa.Instruction.Wait _ -> "WAIT"
+                  | Isa.Instruction.Sys Isa.Sys.Halt -> "HALT"
+                  | _ -> "instruction"
+                in
+
+                Or_error.errorf
+                  "budget '%s': unbounded %s at address %d"
+                  name 
+                  instruction_name
+                  address
+
+              | Some cost ->
+
+                (match instruction with 
+                 | Isa.Instruction.Jmp _ 
+                   when address <> to_addr - 1 ->
+                   
+                   Or_error.errorf
+                    "budget '%s': jump inside range at address %d"
+                    name 
+                    address
+                    
+                 | _ ->
+                   sum (address + 1) (total + cost))
+            )
+          in
+
+          sum from_addr 0
+  in
+
+  (* Check every budget in the original assembly items.
+     Stop at the first validation error. *)
+
+  let rec loop = function
+    | [] ->
+      Ok ()
+
+    | Budget { name; from; to_; cycles } :: rest ->
+
+      (match check_budget ~name ~from ~to_ ~cycles with 
+       | Error error ->
+         Error error
+         
+       | Ok () ->
+         loop rest)
+    
+    | Label _ :: rest 
+    | Instr _ :: rest 
+    | Jump _ :: rest ->
+      loop rest
+  in
+
+  loop items
+;;
+
+(* ========================================================= *)
 (* Public assembly interface                                 *)
 (* ========================================================= *)
 
@@ -318,7 +457,19 @@ let assemble items =
        Error error
        
      | Ok () ->
-       resolve_instructions labels items)
+       
+       (match resolve_instructions labels items with 
+        | Error error ->
+          Error error
+          
+        | Ok instructions ->
+          
+          (match check_budgets labels items instructions with 
+           | Error error ->
+             Error error
+             
+           | Ok () ->
+             Ok instructions)))
 ;;
 
 (* Assemble and encode a complete program-memory image.
