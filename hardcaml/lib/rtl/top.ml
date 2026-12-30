@@ -22,7 +22,15 @@ module O = struct
   [@@deriving hardcaml]
 end
 
-let create scope (i : _ I.t) =
+let create 
+  ?(num_cores = Host_controller.max_cores)
+  scope 
+  (i : _ I.t) 
+  =
+  if num_cores < 1 || num_cores > Host_controller.max_cores
+  then 
+  invalid_arg "Top: num_cores must be between 1 and 4";
+  
   (* --- Reset and register specification --- *)
 
   let reset = ~:(i.rst_n) in
@@ -105,18 +113,38 @@ let create scope (i : _ I.t) =
 
   let tx_byte = wire 8 in
 
-  let cpu_pc = wire Isa.Arch.pc_width in
-  let cpu_halt_status = wire 2 in
+  (* Create one feedback interface for each possible core.
+     
+     Physically instantiated cores receive wires.
+     Uninstantiated cores are tied to zero.
+  *)
 
-  let cpu_x = wire Isa.Arch.data_width in
-  let cpu_y = wire Isa.Arch.data_width in
-  let cpu_c = wire Isa.Arch.data_width in
+  let core_feedback =
+    List.init Host_controller.max_cores ~f:(fun k ->
+      
+      let make width =
+        if k < num_cores
+        then wire width
+        else zero width
+      in
+      
+      { Host_controller.Core_in.pc =
+          make Isa.Arch.pc_width
+      
+      ; halt_status = make 2
 
-  let cpu_pins_out = wire Isa.Arch.data_width in
-  let cpu_pins_oe = wire Isa.Arch.data_width in
-  let cpu_uo_out = wire Isa.Arch.data_width in
+      ; x = make Isa.Arch.data_width
+      ; y = make Isa.Arch.data_width
+      ; c = make Isa.Arch.data_width
 
-  let cpu_prog_read_data = wire Isa.Arch.instruction_width in
+      ; pins_out = make Isa.Arch.data_width
+      ; pins_oe = make Isa.Arch.data_width
+      ; uo_out = make Isa.Arch.data_width
+
+      ; prog_read_data =
+          make Isa.Arch.instruction_width
+      })
+  in
 
   (* --- SPI slave --- *)
 
@@ -136,7 +164,7 @@ let create scope (i : _ I.t) =
       } 
   in
 
-  (* --- Host controller --- *)
+  (* --- Multicore host controller --- *)
 
   (* Responsible for command decoding, validation,
      responses and CPU control.
@@ -144,6 +172,7 @@ let create scope (i : _ I.t) =
 
   let ctrl =
     Host_controller.create
+      ~num_cores
       scope
       { Host_controller.I.clock = i.clk
       ; reset
@@ -154,20 +183,7 @@ let create scope (i : _ I.t) =
       ; byte_in = spi.byte_in
       ; byte_count = spi.byte_count
 
-      (* Architectural CPU state. *)
-      ; pc = cpu_pc
-      ; halt_status = cpu_halt_status
-      
-      ; x = cpu_x
-      ; y = cpu_y
-      ; c = cpu_c
-
-      ; pins_out = cpu_pins_out 
-      ; pins_oe = cpu_pins_oe
-      ; uo_out = cpu_uo_out
-
-      (* Shared program-memory read port. *)
-      ; prog_read_data = cpu_prog_read_data
+      ; cores = core_feedback
       }
   in
 
@@ -175,70 +191,161 @@ let create scope (i : _ I.t) =
 
   tx_byte <-- ctrl.tx_byte;
 
-  (* --- Silverfox CPU --- *)
+  (* --- Silverfox CPU cores --- *)
 
-  let cpu =
-    Cpu.create
-      scope
-      { Cpu.I.clock = i.clk
-      ; reset 
+  (* Instantiate each enabled core with its own
+     execution-control and programming interface.
+     
+     All cores receive the same synchronized
+     protocol input banks.
+  *)
 
-      (* Host execution control. *)
-      ; cpu_reset = ctrl.cpu_reset
-      ; hold = ctrl.hold
-      ; resume = ctrl.resume
+  List.iteri ctrl.cores ~f:(fun k control ->
+    
+    if k < num_cores
+    then (
 
-      (* Synchronized protocol inputs. *)
-      ; ui_in = cpu_ui_in
-      ; uio_in = uio_sync
+      let cpu =
+        Cpu.create
+          scope
+          { Cpu.I.clock = i.clk
+          ; reset 
 
-      (* Host program-memory access. *)
-      ; prog_we = ctrl.prog_we
-      ; prog_addr = ctrl.prog_addr
-      ; prog_data = ctrl.prog_data
+          (* Independent execution control. *)
 
-      (* Host architectural-state write port. *)
-      ; state_we = ctrl.state_we
-      ; state_sel = ctrl.state_sel
-      ; state_data = ctrl.state_data
-      }
+          ; cpu_reset = control.cpu_reset
+          ; hold = control.hold
+          ; resume = control.resume
+
+          (* Shared synchronized physical inputs. *)
+
+          ; ui_in = cpu_ui_in
+          ; uio_in = uio_sync
+
+          (* Independent program-memory access. *)
+
+          ; prog_we = control.prog_we
+          ; prog_addr = control.prog_addr
+          ; prog_data = control.prog_data
+
+          (* Independent architectural-state access. *)
+
+          ; state_we = control.state_we
+          ; state_sel = control.state_sel
+          ; state_data = control.state_data
+          }
+      in
+
+      (* Connect this CPU to its corresponding
+         controller feedback interface. *)
+
+      let feedback =
+        List.nth_exn core_feedback k
+      in
+
+      feedback.pc <-- cpu.pc;
+      feedback.halt_status <-- cpu.halt_status;
+
+      feedback.x <-- cpu.x;
+      feedback.y <-- cpu.y;
+      feedback.c <-- cpu.c;
+
+      feedback.pins_out <-- cpu.pins_out;
+      feedback.pins_oe <-- cpu.pins_oe;
+      feedback.uo_out <-- cpu.uo_out;
+
+      feedback.prog_read_data <-- cpu.prog_read_data
+    ));
+
+  (* ==================================================== *)
+  (* Programmable GPIO ownership                          *)
+  (* ==================================================== *)
+
+  (* Every physical output pin has an associated
+     two-bit owner field.
+  
+     00 = core 0
+     01 = core 1
+     10 = core 2
+     11 = core 3
+  *)
+
+  let owner_of_pin owners pin =
+    select owners
+      ~high:((2 * pin) + 1)
+      ~low:(2 * pin)
   in
 
-  (* --- Connect CPU outputs to host controller --- *)
+  (* Select one output bit from the owning core. *)
 
-  cpu_pc <-- cpu.pc;
-  cpu_halt_status <-- cpu.halt_status;
+  let select_pin owners pin get_bank =
+    let owner =
+      owner_of_pin owners pin
+    in
 
-  cpu_x <-- cpu.x;
-  cpu_y <-- cpu.y;
-  cpu_c <-- cpu.c;
+    let core_bits =
+      List.map core_feedback ~f:(fun core ->
+        let bank =
+          get_bank core
+        in
+        
+        List.nth_exn (bits_lsb bank) pin)
+    in
 
-  cpu_pins_out <-- cpu.pins_out;
-  cpu_pins_oe <-- cpu.pins_oe;
-  cpu_uo_out <-- cpu.uo_out;
+    mux owner core_bits
+  in
 
-  cpu_prog_read_data <-- cpu.prog_read_data;
+  (* Select all eight output bits independently. *)
 
-  (* --- Physical MISO outputs --- *)
+  let select_bank owners get_bank =
+    List.init 8 ~f:(fun pin ->
+      select_pin owners pin get_bank)
+    |> concat_lsb
+  in
 
-  (* MISO is low while deselected. It follows the synchronized CS, so it
-     drops about three clocks after CS_N rises; the spec's eight-clock
-     CS-high minimum covers that. Gating with the raw pin would create a
-     combinational input-to-output path for STA. spi_cs_n is also high
-     during reset, because host_ready is cleared. *)
+  (* --- Physical UO outputs --- *)
 
-  let host_miso = (spi.miso &: ~:spi_cs_n) -- "host_miso" in
+  let protocol_uo =
+    select_bank
+      ctrl.uo_owners
+      (fun core -> core.uo_out)
+  in
 
-  (* --- Physical output ownership --- *)
+  (* --- Physical UIO outputs --- *)
 
-  (* UO_OUT[1] belongs exclusively to the SPI host.
+  let uio_out =
+    select_bank
+      ctrl.uio_owners
+      (fun core -> core.pins_out)
+  in
+
+  let uio_oe =
+    select_bank
+      ctrl.uio_owners
+      (fun core -> core.pins_oe)
+  in
+
+  (* ==================================================== *)
+  (* Physical host-interface ownership                    *)
+  (* ==================================================== *)
+
+  (* MISO is low while deselected. It follows the synchronized CS (about
+     three clocks after CS_N rises), which the eight-clock CS-high minimum
+     covers; spi_cs_n is also high during reset, because host_ready is
+     cleared. Gating with the raw pin would add a combinational
+     input-to-output path for STA. *)
+
+  let host_miso =
+    (spi.miso &: ~:spi_cs_n) -- "host_miso"
+  in
+
+  (* UO[1] belongs permanently to the host interface.
   
-     The CPU may still modify its architectural UO_OUT
-     register, but cannot drive physical output pin 1.
+     No programmable owner assignment may override MISO.
   *)
 
   let uo_out =
-    List.mapi (bits_lsb cpu.uo_out)
+    List.mapi (bits_lsb protocol_uo)
       ~f:(fun pin value ->
         if pin = 1
         then host_miso
@@ -249,7 +356,7 @@ let create scope (i : _ I.t) =
   (* --- Tiny Tapeout outputs --- *)
 
   { O.uo_out = uo_out
-  ; uio_out = cpu.pins_out
-  ; uio_oe = cpu.pins_oe
+  ; uio_out
+  ; uio_oe
   }
 ;;

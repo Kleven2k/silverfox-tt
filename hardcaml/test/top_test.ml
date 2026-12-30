@@ -63,6 +63,18 @@ let read_uo_out bench =
   get_int bench.outputs.uo_out
 ;;
 
+let read_uio_out bench =
+  get_int bench.outputs.uio_out
+;;
+
+let read_uio_oe bench =
+  get_int bench.outputs.uio_oe
+;;
+
+let read_uo_pin bench pin =
+  (read_uo_out bench lsr pin) land 1
+;;
+
 let reset_dut bench ~cs_n =
   bench.inputs.rst_n := Bits.gnd;
 
@@ -76,10 +88,10 @@ let reset_dut bench ~cs_n =
   cycle_n bench 8
 ;;
 
-let create_bench ?(half_period = 8) () =
+let create_bench ?(half_period = 8) ?(num_cores = Host_controller.max_cores) () =
   let scope = Scope.create ~flatten_design:true () in
 
-  let sim = Sim.create (Top.create scope) in
+  let sim = Sim.create (Top.create ~num_cores scope) in
 
   let inputs = Cyclesim.inputs sim in
   let outputs = Cyclesim.outputs sim in
@@ -207,6 +219,9 @@ module Command = struct
 
   let read_state = 0x20
   let write_state = 0x21
+
+  let write_owners = 0x30
+  let read_owners = 0x31
 end
 
 module Result_code = struct
@@ -216,7 +231,17 @@ end
 
 module State_selector = struct
   let x = 0
+  let y = 1
+  let c = 2
+
+  let pins_out = 3
+  let pins_oe = 4
   let uo_out = 5
+end
+
+module Owner_bank = struct
+  let uo = 0
+  let uio = 1
 end
 
 (* SPI frame:
@@ -284,43 +309,57 @@ let command_ok bench ~cmd ~addr ~data =
     ~expect:(Result_code.ok, 0)
 ;;
 
+(* --- Multicore address encoding --- *)
+
+(* Core-specific commands encode the core number in
+   address[7:6] and the local address in address[5:0]. *)
+let core_address ~core ~offset =
+  if core < 0 || core >= 4
+  then invalid_arg "Invalid core number";
+
+  if offset < 0 || offset >= 64
+  then invalid_arg "Invalid core address offset";
+
+  (core lsl 6) lor offset
+;;
+
 (* --- Execution control --- *)
 
-let stop bench =
+let stop ?(core = 0) bench =
   command_ok bench 
     ~cmd:Command.stop
-    ~addr:0
+    ~addr:(core_address ~core ~offset:0)
     ~data:0
 ;;
 
-let restart bench =
+let restart ?(core = 0) bench =
   command_ok bench
     ~cmd:Command.restart
-    ~addr:0
+    ~addr:(core_address ~core ~offset:0)
     ~data:0
 ;;
 
-let resume bench =
+let resume ?(core = 0) bench =
   command_ok bench
     ~cmd:Command.resume
-    ~addr:0
+    ~addr:(core_address ~core ~offset:0)
     ~data:0
 ;;
 
 (* --- Program memory access --- *)
 
-let write_instruction bench ~addr instruction =
+let write_instruction ?(core = 0) bench ~addr instruction =
   command_ok bench
     ~cmd:Command.write_instr
-    ~addr
+    ~addr:(core_address ~core ~offset:addr)
     ~data:(Isa.Instruction.encode instruction)
 ;;
 
-let read_instruction bench ~addr =
+let read_instruction ?(core = 0) bench ~addr =
   let result, word =
     command bench
       ~cmd:Command.read_instr
-      ~addr
+      ~addr:(core_address ~core ~offset:addr)
       ~data:0
   in
 
@@ -329,32 +368,32 @@ let read_instruction bench ~addr =
   word 
 ;;
 
-let load_program bench instructions =
+let load_program ?(core = 0) bench instructions =
   List.iteri instructions ~f:(fun addr instruction ->
-    write_instruction bench ~addr instruction)
+    write_instruction ~core bench ~addr instruction)
 ;;
 
-let verify_program bench instructions =
+let verify_program ?(core = 0) bench instructions =
   List.iteri instructions ~f:(fun addr instruction ->
     [%test_result: int] 
-      (read_instruction bench ~addr)
+      (read_instruction ~core bench ~addr)
       ~expect:(Isa.Instruction.encode instruction))
 ;;
 
 (* --- Architectural state access --- *)
 
-let write_state bench ~sel ~data =
+let write_state ?(core = 0) bench ~sel ~data =
   command_ok bench 
     ~cmd:Command.write_state 
-    ~addr:sel
+    ~addr:(core_address ~core ~offset:sel)
     ~data
 ;;
 
-let read_state bench ~sel =
+let read_state ?(core = 0) bench ~sel =
   let result, response =
     command bench
       ~cmd:Command.read_state
-      ~addr:sel
+      ~addr:(core_address ~core ~offset:sel)
       ~data:0
   in
 
@@ -363,13 +402,51 @@ let read_state bench ~sel =
   response
 ;;
 
+(* --- GPIO ownership access --- *)
+
+let write_owners bench ~bank ~owners =
+  command_ok bench
+    ~cmd:Command.write_owners
+    ~addr:bank
+    ~data:owners
+;;
+
+let read_owners bench ~bank =
+  let result, response =
+    command bench
+      ~cmd:Command.read_owners
+      ~addr:bank
+      ~data:0
+  in
+
+  [%test_result: int] result ~expect:Result_code.ok;
+
+  response
+;;
+
+(* Encode eight pin owners into a 16-bit ownership word.
+   List index corresponds to the physical pin number. *)
+let encode_owners owners =
+  List.foldi owners ~init:0 ~f:(fun pin word owner ->
+    word lor (owner lsl (2 * pin)))
+;;
+
+(* Independent software model of physical GPIO ownership. *)
+let expected_owned_bank ~owners ~values =
+  List.foldi owners ~init:0 ~f:(fun pin result owner ->
+    let value = List.nth_exn values owner in
+    let bit = (value lsr pin) land 1 in
+    
+    result lor (bit lsl pin))
+;;
+
 (* --- Status ---- *)
 
-let read_status bench =
+let read_status ?(core = 0) bench =
   let result, response =
     command bench 
       ~cmd:Command.status 
-      ~addr:0
+      ~addr:(core_address ~core ~offset:0)
       ~data:0
   in
 
@@ -396,18 +473,29 @@ let status_halt status =
    causing an infinite testbench loop.
 *)
 
-let poll_halted ?(max_polls = 16) bench =
+let poll_halted ?(core = 0) ?(max_polls = 16) bench =
   let rec poll remaining =
     if remaining = 0
-    then failwith "CPU did not halt";
+    then 
+      raise_s [%message
+        "CPU did not halt"
+        (core : int)];
 
-    let status = read_status bench in
+    let status = read_status ~core bench in
 
     match status_halt status with
     | 0b01 -> status
     | 0b00 -> poll (remaining - 1)
-    | 0b10 -> raise_s [%message "CPU trapped on illegal instruction" (status : Int.Hex.t)]
-    | _ -> raise_s [%message "Reserved CPU halt status" (status : Int.Hex.t)]
+    | 0b10 -> 
+      raise_s [%message 
+        "CPU trapped on illegal instruction" 
+        (core : int)
+        (status : Int.Hex.t)]
+    | _ -> 
+      raise_s [%message 
+        "Reserved CPU halt status" 
+        (core : int)
+        (status : Int.Hex.t)]
   in
   
   poll max_polls
@@ -441,6 +529,109 @@ let wait_for condition bank pin =
     ; bank
     ; pin = Isa.Pin.of_int_exn pin
     }
+;;
+
+let delay cycles =
+  Isa.Instruction.Delay
+    { cycles = Isa.Delay_cycles.of_int_exn cycles }
+;;
+
+let jmp target =
+  Isa.Instruction.Jmp
+    (Isa.Jmp.Always
+      { target = Isa.Target.of_int_exn target })
+;;
+
+(* Generate a continuous periodic waveform on a UO pin. *)
+let toggle_program ~pin ~delay_cycles =
+  let mask = 1 lsl pin in
+
+  [ set_gpio
+      Isa.Gpio_register.Uo_out
+      Isa.Gpio_operation.Set_bits
+      mask
+
+  ; delay delay_cycles
+
+  ; set_gpio
+      Isa.Gpio_register.Uo_out
+      Isa.Gpio_operation.Clear_bits
+      mask
+
+  ; delay delay_cycles
+
+  ; jmp 0
+  ]
+;;
+
+(* --- Waveform verification --- *)
+
+let capture_uo_trace bench ~cycles =
+  Array.init cycles ~f:(fun _ ->
+    bench.step ();
+    read_uo_out bench)
+;;
+
+let check_periodic_pin_exn
+    ~pin
+    ~high_cycles
+    ~low_cycles
+    trace 
+  =
+  let period = high_cycles + low_cycles in
+
+  let sample cycle =
+    (trace.(cycle) lsr pin) land 1
+  in
+
+  (* Find a rising edge to establish the waveform phase.
+  
+     The CPUs are restarted through separate SPI frames,
+     so their initial phases are not necessarily aligned. *)
+  let first_rise =
+    match
+      List.find
+        (List.range 1 (Array.length trace))
+        ~f:(fun cycle ->
+          sample (cycle - 1) = 0
+          && sample cycle = 1)
+    with
+    | Some cycle -> cycle
+    | None ->
+      raise_s
+        [%message
+          "No rising edge found"
+          (pin : int)]
+  in
+
+  (* Ensure that we have enough samples for several periods. *)
+  if Array.length trace - first_rise < 3 * period
+  then
+    failwith "Waveform trace is to short";
+
+  (* Check every captured sample against the expected waveform. *)
+  Array.iteri trace ~f:(fun cycle _ ->
+    let phase =
+      (((cycle - first_rise) mod period) + period)
+      mod period
+    in
+    
+    let expected =
+      if phase < high_cycles then 1 else 0
+    in
+    
+    let actual = sample cycle in
+    
+    if actual <> expected
+    then
+      raise_s
+        [%message
+          "Incorrect waveform timing"
+          (pin : int)
+          (cycle : int)
+          (phase : int)
+          (expected : int)
+          (actual : int)])
 ;;
 
 (* --- Integration tests --- *)
@@ -747,4 +938,284 @@ let%test_unit "top: reset with CS low ignores incomplete transaction" =
   [%test_result: int]
     status 
     ~expect:0x0001
+;;
+
+(* --- Test 5: Independent concurrent execution --- *)
+
+let%test_unit "top: two cores execute concurrently" =
+  let bench = create_bench () in
+
+  (* Core 0 generates a waveform on UO[0].
+     Core 1 generates a different waveform on UO[2]. *)
+
+  let program0 =
+    toggle_program ~pin:0 ~delay_cycles:8
+  in
+
+  let program1 =
+    toggle_program ~pin:2 ~delay_cycles:16
+  in
+
+  (* Load independent program memories through SPI. *)
+
+  load_program ~core:0 bench program0;
+  load_program ~core:1 bench program1;
+
+  (* Read back both programs AFTER loading both cores.
+
+     This catches accidental sharing or overwriting
+     of program memory between cores. *)
+
+  verify_program ~core:0 bench program0;
+  verify_program ~core:1 bench program1;
+
+  (* Both cores must remain held during programming. *)
+
+  [%test_result: int]
+    (read_status ~core:0 bench)
+    ~expect:0x0004;
+
+  [%test_result: int]
+    (read_status ~core:1 bench)
+    ~expect:0x0004;
+
+  (* UO[0] belongs to core 0.
+     UO[2] belongs to core 1.
+     All remaining programmable pins belong to core 0. *)
+
+  let owners = 1 lsl (2 * 2) in
+
+  write_owners bench
+    ~bank:Owner_bank.uo
+    ~owners;
+
+  [%test_result: int]
+    (read_owners bench ~bank:Owner_bank.uo)
+    ~expect:0x0010;
+
+  (* Loading and ownership configuration must not
+     cause either program to execute. *)
+
+  [%test_result: int]
+    (read_uo_out bench)
+    ~expect:0;
+
+  (* Start both cores independently. *)
+
+  restart ~core:0 bench;
+  restart ~core:1 bench;
+
+  (* Capture both physical outputs during the same
+     256 consecutive system clock cycles. *)
+
+  let trace =
+    capture_uo_trace bench ~cycles:256
+  in
+
+  (* Core 0: SET + DELAY 8 + CLEAR + DELAY 8 + JMP.
+     Period = 19 cycles. *)
+
+  check_periodic_pin_exn
+    ~pin:0
+    ~high_cycles:9
+    ~low_cycles:10
+    trace;
+
+  (* Core 1: SET + DELAY 16 + CLEAR + DELAY 16 + JMP.
+     Period = 35 cycles. *)
+
+  check_periodic_pin_exn
+    ~pin:2
+    ~high_cycles:17
+    ~low_cycles:18
+    trace;
+
+  (* Both cores must still be running. *)
+
+  List.iter [ 0; 1 ] ~f:(fun core ->
+    let status = read_status ~core bench in
+
+    [%test_result: int]
+      (status_held status)
+      ~expect:0;
+
+    [%test_result: int]
+      (status_halt status)
+      ~expect:0);
+
+  (* The remaining cores must not have been started. *)
+
+  List.iter [ 2; 3 ] ~f:(fun core ->
+    [%test_result: int]
+      (read_status ~core bench)
+      ~expect:0x0004)
+;;
+
+(* --- Test 6: Physical GPIO ownership --- *)
+
+let%test_unit "top: programmable GPIO ownership across four cores" =
+  let bench = create_bench () in
+
+  let default_owners =
+    List.init 8 ~f:(fun _ -> 0)
+  in
+
+  (* Perform two rounds so every core has a unique
+     two-bit signature on each programmable output pin. *)
+
+  for phase = 0 to 1 do
+
+    (* Return one GPIO pattern per core.
+
+       The selected bit of the core number determines
+       whether the pattern is inverted. *)
+    let values pattern =
+      List.init 4 ~f:(fun core ->
+        if (core land (1 lsl phase)) = 0
+        then pattern
+        else pattern lxor 0xFF)
+    in
+
+    let uo_values =
+      List.map (values 0x96) ~f:(fun value ->
+        value lor 0x02)
+    in
+
+    let uio_values = values 0xA5 in
+    let oe_values = values 0x33 in
+
+    (* Every core remains held throughout this test.
+       Configure architectural GPIO registers through SPI. *)
+
+    for core = 0 to 3 do
+
+      write_state ~core bench
+        ~sel:State_selector.uo_out
+        ~data:(List.nth_exn uo_values core);
+
+      write_state ~core bench
+        ~sel:State_selector.pins_out
+        ~data:(List.nth_exn uio_values core);
+
+      write_state ~core bench
+        ~sel:State_selector.pins_oe
+        ~data:(List.nth_exn oe_values core)
+
+    done;
+
+    (* Restore default ownership before testing
+       the programmable routing. *)
+
+    write_owners bench
+      ~bank:Owner_bank.uo
+      ~owners:0;
+
+    write_owners bench
+      ~bank:Owner_bank.uio
+      ~owners:0;
+
+    let current_uo = ref default_owners in
+    let current_uio = ref default_owners in
+
+    (* Check the actual physical pins, rather than
+       only reading the architectural registers. *)
+
+    let check_outputs () =
+      let expected_uo =
+        expected_owned_bank
+          ~owners:!current_uo
+          ~values:uo_values
+        land 0xFD
+      in
+
+      let expected_uio =
+        expected_owned_bank
+          ~owners:!current_uio
+          ~values:uio_values
+      in
+
+      let expected_oe =
+        expected_owned_bank
+          ~owners:!current_uio
+          ~values:oe_values
+      in
+
+      [%test_result: int]
+        (read_uo_out bench)
+        ~expect:expected_uo;
+
+      [%test_result: int]
+        (read_uio_out bench)
+        ~expect:expected_uio;
+
+      [%test_result: int]
+        (read_uio_oe bench)
+        ~expect:expected_oe
+    in
+
+    (* Initially, every programmable pin belongs to core 0. *)
+
+    check_outputs ();
+
+    (* Rotate ownership so every pin is assigned
+       to every possible core. *)
+
+    for rotation = 0 to 3 do
+
+      let uo_owners =
+        List.init 8 ~f:(fun pin ->
+          (pin + rotation) land 3)
+      in
+
+      let uio_owners =
+        List.init 8 ~f:(fun pin ->
+          (3 - (pin land 3) + rotation) land 3)
+      in
+
+      (* Change UO ownership independently. *)
+
+      write_owners bench
+        ~bank:Owner_bank.uo
+        ~owners:(encode_owners uo_owners);
+
+      current_uo := uo_owners;
+
+      (* Neither UIO_OUT nor UIO_OE should change. *)
+
+      check_outputs ();
+
+      (* Change UIO ownership independently. *)
+
+      write_owners bench
+        ~bank:Owner_bank.uio
+        ~owners:(encode_owners uio_owners);
+
+      current_uio := uio_owners;
+
+      (* UIO_OUT and UIO_OE must follow the same owner. *)
+
+      check_outputs ();
+
+      (* Verify that ownership registers also
+         read back correctly through SPI. *)
+
+      [%test_result: int]
+        (read_owners bench ~bank:Owner_bank.uo)
+        ~expect:(encode_owners uo_owners);
+
+      [%test_result: int]
+        (read_owners bench ~bank:Owner_bank.uio)
+        ~expect:(encode_owners uio_owners)
+
+    done
+
+  done;
+
+  (* Ownership configuration must not start any CPU. *)
+
+  for core = 0 to 3 do
+    [%test_result: int]
+      (read_status ~core bench)
+      ~expect:0x0004
+  done
 ;;
