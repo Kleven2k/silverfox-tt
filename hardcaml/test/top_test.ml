@@ -1219,3 +1219,216 @@ let%test_unit "top: programmable GPIO ownership across four cores" =
       ~expect:0x0004
   done
 ;;
+
+(* --- Test 7: Live program replacement --- *)
+
+let%test_unit "top: hot-swap preserves another core's cycle timing" =
+  let program0 =
+    toggle_program ~pin:0 ~delay_cycles:8
+  in
+
+  let original_program1 =
+    toggle_program ~pin:2 ~delay_cycles:16
+  in
+
+  let replacement_program1 =
+    toggle_program ~pin:2 ~delay_cycles:5
+  in
+
+  (* Both simulations must start from exactly the
+     same configuration and execution phase. *)
+
+  let prepare_bench () =
+    let bench = create_bench () in
+
+    load_program ~core:0 bench program0;
+    load_program ~core:1 bench original_program1;
+
+    verify_program ~core:0 bench program0;
+    verify_program ~core:1 bench original_program1;
+
+    (* UO[0] belongs to core 0.
+       UO[2] belongs to core 1. *)
+
+    write_owners bench
+      ~bank:Owner_bank.uo
+      ~owners:0x0010;
+
+    (* Start core 1 first.
+
+       The completion of core 0's RESTART frame
+       establishes the common recording origin. *)
+
+    restart ~core:1 bench;
+    restart ~core:0 bench;
+
+    bench
+  in
+
+  (* --- Prepare two identical systems --- *)
+
+  let reference = prepare_bench () in
+  let bench = prepare_bench () in
+
+  (* --- Record every cycle of the hot-swap run --- *)
+
+  let recorded = ref [] in
+
+  (* While core 1 is held, optionally check that
+     its physical output remains unchanged. *)
+
+  let held_pin = ref None in
+
+  let monitored_bench =
+    { bench with
+      step =
+        (fun () ->
+          bench.step ();
+
+          recorded :=
+            read_uo_out bench :: !recorded;
+
+          Option.iter !held_pin ~f:(fun expected ->
+            [%test_result: int]
+              (read_uo_pin bench 2)
+              ~expect:expected))
+    }
+  in
+
+  (* --- Confirm the original program is running --- *)
+
+  let before_swap =
+    capture_uo_trace monitored_bench ~cycles:256
+  in
+
+  check_periodic_pin_exn
+    ~pin:2
+    ~high_cycles:17
+    ~low_cycles:18
+    before_swap;
+
+  (* --- Stop only core 1 --- *)
+
+  stop ~core:1 monitored_bench;
+
+  let status =
+    read_status ~core:1 monitored_bench
+  in
+
+  [%test_result: int]
+    (status_held status)
+    ~expect:1;
+
+  (* Core 1 must retain its last pin value
+     throughout the programming operation. *)
+
+  held_pin :=
+    Some (read_uo_pin monitored_bench 2);
+
+  (* --- Replace core 1's program through SPI --- *)
+
+  load_program
+    ~core:1
+    monitored_bench
+    replacement_program1;
+
+  verify_program
+    ~core:1
+    monitored_bench
+    replacement_program1;
+
+  (* Programming must not release HOLD. *)
+
+  let status =
+    read_status ~core:1 monitored_bench
+  in
+
+  [%test_result: int]
+    (status_held status)
+    ~expect:1;
+
+  (* --- Restart core 1 with its replacement program --- *)
+
+  held_pin := None;
+
+  restart ~core:1 monitored_bench;
+
+  (* --- Confirm the replacement program executes --- *)
+
+  let after_swap =
+    capture_uo_trace monitored_bench ~cycles:256
+  in
+
+  (* DELAY 5 gives:
+       high phase = 6 cycles
+       low phase  = 7 cycles
+       period     = 13 cycles *)
+
+  check_periodic_pin_exn
+    ~pin:2
+    ~high_cycles:6
+    ~low_cycles:7
+    after_swap;
+
+  (* Both cores must still be running. *)
+
+  List.iter [ 0; 1 ] ~f:(fun core ->
+    let status =
+      read_status ~core monitored_bench
+    in
+
+    [%test_result: int]
+      (status_held status)
+      ~expect:0;
+
+    [%test_result: int]
+      (status_halt status)
+      ~expect:0);
+
+  (* --- Construct the complete hot-swap trace --- *)
+
+  let actual_trace =
+    !recorded
+    |> List.rev
+    |> Array.of_list
+  in
+
+  (* Advance the reference system by exactly the same
+     number of cycles, without performing the hot-swap. *)
+
+  let reference_trace =
+    capture_uo_trace reference
+      ~cycles:(Array.length actual_trace)
+  in
+
+  (* Independently verify the reference waveform.
+
+     This prevents a broken but identical waveform
+     in both simulations from passing the test. *)
+
+  check_periodic_pin_exn
+    ~pin:0
+    ~high_cycles:9
+    ~low_cycles:10
+    reference_trace;
+
+  (* --- Compare every cycle of core 0's physical output --- *)
+
+  Array.iteri actual_trace ~f:(fun cycle actual ->
+    let actual =
+      actual land 1
+    in
+
+    let expected =
+      reference_trace.(cycle) land 1
+    in
+
+    if actual <> expected
+    then
+      raise_s
+        [%message
+          "Hot-swap disturbed core 0"
+          (cycle : int)
+          (expected : int)
+          (actual : int)])
+;;
