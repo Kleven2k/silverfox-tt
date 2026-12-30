@@ -38,7 +38,8 @@ READ_OWNERS = 0x31
 OWNER_UO = 0
 OWNER_UIO = 1
 
-NUM_CORES = 4
+# Must match num_cores in hardcaml/lib/rtl/top.ml (the generated project.v).
+NUM_CORES = 2
 
 OK = 0x00
 UNKNOWN_COMMAND = 0x01
@@ -371,24 +372,37 @@ async def test_reset_with_cs_low(dut):
 
 
 @cocotb.test()
-async def test_four_core_execution(dut):
-    """Four independent CPUs share physical GPIO through
-    programmable ownership.
+async def test_multicore_execution(dut):
+    """Every core runs its own program, and together they share the
+    physical UO pins through programmable ownership.
 
     Every program waits for the same protocol input,
-    then continues independently to HALT.
+    then continues independently to HALT. Works for any
+    NUM_CORES from 1 to 4.
     """
 
     host = await start(dut)
 
     # --- Independent programs ---
 
+    # (value before WAIT, value after WAIT)
     patterns = [
         (0x01, 0x10),  # Core 0
         (0x20, 0x00),  # Core 1
         (0x04, 0x40),  # Core 2
         (0x08, 0x80),  # Core 3
-    ]
+    ][:NUM_CORES]
+
+    # Pin p belongs to core p mod NUM_CORES.
+    owners = sum((pin % NUM_CORES) << (2 * pin) for pin in range(8))
+
+    def expected_uo(stage):
+        """Each pin shows its owner's bit; uo_out[1] is MISO (low)."""
+        value = 0
+        for pin in range(8):
+            if pin != MISO:
+                value |= patterns[pin % NUM_CORES][stage] & (1 << pin)
+        return value
 
     programs = [
         [
@@ -427,9 +441,9 @@ async def test_four_core_execution(dut):
 
     # --- Configure physical GPIO ownership ---
 
-    await host.write_owners(OWNER_UO, 0xE4E4)
+    await host.write_owners(OWNER_UO, owners)
 
-    assert await host.read_owners(OWNER_UO) == 0xE4E4
+    assert await host.read_owners(OWNER_UO) == owners
     assert await host.read_owners(OWNER_UIO) == 0
 
     # --- Start all four CPUs independently ---
@@ -452,8 +466,8 @@ async def test_four_core_execution(dut):
 
     # Each CPU contributes its own physical output.
 
-    assert host.uo_out() == 0x2D, (
-        f"Expected combined output 0x2D, "
+    assert host.uo_out() == expected_uo(0), (
+        f"Expected combined output {expected_uo(0):#04x}, "
         f"got {host.uo_out():#04x}"
     )
 
@@ -488,8 +502,8 @@ async def test_four_core_execution(dut):
 
     # --- Verify final physical GPIO routing ---
 
-    assert host.uo_out() == 0xD0, (
-        f"Expected combined output 0xD0, "
+    assert host.uo_out() == expected_uo(1), (
+        f"Expected combined output {expected_uo(1):#04x}, "
         f"got {host.uo_out():#04x}"
     )
 

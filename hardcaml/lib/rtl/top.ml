@@ -23,7 +23,11 @@ module O = struct
 end
 
 let create 
-  ?(num_cores = Host_controller.max_cores)
+  (* The number of cores built into project.v. Four fit the area, but the
+     four-core harden exceeds GitHub's six-hour limit, so the generated
+     chip uses two for now. The Hardcaml tests build all four. Must match
+     NUM_CORES in test/test.py. *)
+  ?(num_cores = 2)
   scope 
   (i : _ I.t) 
   =
