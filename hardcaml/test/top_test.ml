@@ -634,6 +634,67 @@ let check_periodic_pin_exn
           (actual : int)])
 ;;
 
+(* Check a complete UART frame captured through a physical pin.
+
+   The trace may include an arbitrary idle-high interval
+   before and after the frame. *)
+
+let check_uart_frame_exn ~bit ~byte trace =
+  let first_fall =
+    match
+      List.find
+        (List.range 1 (Array.length trace))
+        ~f:(fun cycle ->
+          trace.(cycle - 1) = 1
+          && trace.(cycle) = 0)
+    with
+    | Some cycle ->
+      cycle
+
+    | None ->
+      failwith "UART start bit not found"
+  in
+
+  let frame_end =
+    first_fall + (10 * bit)
+  in
+
+  if Array.length trace <= frame_end
+  then
+    failwith "Incomplete UART frame capture";
+
+  (* Check the entire recording, including idle intervals. *)
+
+  Array.iteri trace ~f:(fun cycle actual ->
+
+    let expected =
+
+      if cycle < first_fall || cycle >= frame_end
+      then 1
+
+      else
+        let bit_index =
+          (cycle - first_fall) / bit
+        in
+
+        match bit_index with
+        | 0 -> 0
+        | 9 -> 1
+        | index ->
+          (byte lsr (index - 1)) land 1
+    in
+
+    if actual <> expected
+    then
+      raise_s
+        [%message
+          "Physical UART frame mismatch"
+          (byte : Int.Hex.t)
+          (cycle : int)
+          (expected : int)
+          (actual : int)])
+;;
+
 (* --- Integration tests --- *)
 
 (* --- Test 1: Complete host-to-CPU execution path --- *)
@@ -1431,4 +1492,150 @@ let%test_unit "top: hot-swap preserves another core's cycle timing" =
           (cycle : int)
           (expected : int)
           (actual : int)])
+;;
+
+(* ========================================================= *)
+(* UART through the physical host interface                  *)
+(* ========================================================= *)
+
+let%test_unit "top: UART transmits multiple host-supplied bytes" =
+  let bench = create_bench () in
+
+  let core = 1 in
+  let pin = 2 in
+
+  let clock_hz = 40_000_000 in
+  let baud = 2_000_000 in
+  let bit = 20 in
+
+  (* Generate the production UART program. *)
+
+  let program =
+    Uart.tx ~clock_hz ~baud ~pin
+    |> Asm.assemble
+    |> Or_error.ok_exn
+  in
+
+  [%test_result: int]
+    (List.length program)
+    ~expect:11;
+
+  (* --- Load program memory once --- *)
+
+  load_program ~core bench program;
+  verify_program ~core bench program;
+
+  (* Assign physical UO[2] to core 1. *)
+
+  let owners =
+    core lsl (2 * pin)
+  in
+
+  write_owners bench
+    ~bank:Owner_bank.uo
+    ~owners;
+
+  [%test_result: int]
+    (read_owners bench ~bank:Owner_bank.uo)
+    ~expect:0x0010;
+
+  (* RESTART establishes idle-high and reaches HALT. *)
+
+  restart ~core bench;
+
+  [%test_result: int]
+    (poll_halted ~core bench)
+    ~expect:0x0101;
+
+  [%test_result: int]
+    (read_uo_pin bench pin)
+    ~expect:1;
+
+  (* --- Send one byte without reloading program memory --- *)
+
+  let send_byte byte =
+
+    (* Assert HOLD before writing architectural state. *)
+
+    stop ~core bench;
+
+    write_state ~core bench
+      ~sel:State_selector.x
+      ~data:byte;
+
+    [%test_result: int]
+      (read_state ~core bench ~sel:State_selector.x)
+      ~expect:byte;
+
+    [%test_result: int]
+      (read_uo_pin bench pin)
+      ~expect:1;
+
+    (* Record all cycles, including the cycles consumed
+       by the SPI RESUME command. *)
+
+    let recorded = ref [] in
+
+    let monitored_bench =
+      { bench with
+        step =
+          (fun () ->
+            bench.step ();
+
+            recorded :=
+              read_uo_pin bench pin :: !recorded)
+      }
+    in
+
+    resume ~core monitored_bench;
+
+    (* The program must return to the same HALT instruction. *)
+
+    [%test_result: int]
+      (poll_halted ~core monitored_bench)
+      ~expect:0x0101;
+
+    let trace =
+      !recorded
+      |> List.rev
+      |> Array.of_list
+    in
+
+    (* Verify the physical UART waveform independently. *)
+
+    check_uart_frame_exn ~bit ~byte trace;
+
+    (* The transmitted byte was consumed by OUT. *)
+
+    [%test_result: int]
+      (read_state ~core bench ~sel:State_selector.x)
+      ~expect:0;
+
+    [%test_result: int]
+      (read_state ~core bench ~sel:State_selector.c)
+      ~expect:0;
+
+    (* TX must return to idle-high. *)
+
+    [%test_result: int]
+      (read_uo_pin bench pin)
+      ~expect:1
+  in
+
+  (* Send two different bytes using the same program. *)
+
+  send_byte 0x55;
+  send_byte 0xB2;
+
+  (* --- Verify program memory was not modified --- *)
+
+  stop ~core bench;
+
+  verify_program ~core bench program;
+
+  (* Core 0 must have remained untouched. *)
+
+  [%test_result: int]
+    (read_status ~core:0 bench)
+    ~expect:0x0004
 ;;
