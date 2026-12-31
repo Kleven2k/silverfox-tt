@@ -75,6 +75,32 @@ let read_uo_pin bench pin =
   (read_uo_out bench lsr pin) land 1
 ;;
 
+(* Drive protocol input UI[0] before every core clock edge.
+
+   Preserve all other UI bits, including the SPI host pins.
+   
+   This continues driving the protocol input during SPI
+   transactions, because every simulated cycle passes
+   through bench.step. *)
+
+let with_ui0 bench level =
+  { bench with 
+    step =
+      (fun () ->
+        let ui =
+          get_int bench.inputs.ui_in
+        in
+        
+        let ui =
+          (ui land 0xFE) lor (level ())
+        in
+        
+        set_int bench.inputs.ui_in ~width:8 ui;
+        
+        bench.step ())
+  }
+;;
+
 let reset_dut bench ~cs_n =
   bench.inputs.rst_n := Bits.gnd;
 
@@ -400,6 +426,14 @@ let read_state ?(core = 0) bench ~sel =
   [%test_result: int] result ~expect:Result_code.ok;
 
   response
+;;
+
+(* The UART receiver publishes bytes through Y and
+   toggles architectural UO_OUT[1] for notification. *)
+
+let read_uart_rx_flag ~core bench =
+  (read_state ~core bench ~sel:State_selector.uo_out)
+  land 0x02
 ;;
 
 (* --- GPIO ownership access --- *)
@@ -1637,5 +1671,358 @@ let%test_unit "top: UART transmits multiple host-supplied bytes" =
 
   [%test_result: int]
     (read_status ~core:0 bench)
+    ~expect:0x0004
+;;
+
+(* ========================================================= *)
+(* UART TX/RX loopback                                       *)
+(* ========================================================= *)
+
+let%test_unit "top: UART loopback between two cores" =
+  let base_bench = create_bench ~num_cores:2 () in
+
+  (* Connect physical UO[0] back to physical UI[0]. *)
+
+  let bench =
+    with_ui0 base_bench
+      (fun () -> read_uo_pin base_bench 0)
+  in
+
+  let tx_core = 0 in
+  let rx_core = 1 in
+
+  let clock_hz = 40_000_000 in
+  let baud = 2_000_000 in
+
+  (* --- Independently assemble both UART programs --- *)
+
+  let tx_program =
+    Uart.tx
+      ~clock_hz
+      ~baud
+      ~pin:0
+    |> Asm.assemble
+    |> Or_error.ok_exn
+  in
+
+  let rx_program =
+    Uart.rx
+      ~clock_hz
+      ~baud
+      ~pin:0
+    |> Asm.assemble
+    |> Or_error.ok_exn
+  in
+
+  [%test_result: int]
+    (List.length tx_program)
+    ~expect:11;
+
+  [%test_result: int]
+    (List.length rx_program)
+    ~expect:12;
+
+  (* --- Load and verify both program memories --- *)
+
+  load_program ~core:tx_core bench tx_program;
+  load_program ~core:rx_core bench rx_program;
+
+  verify_program ~core:tx_core bench tx_program;
+  verify_program ~core:rx_core bench rx_program;
+
+  (* Physical UO[0] belongs to core 0. *)
+
+  write_owners bench
+    ~bank:Owner_bank.uo
+    ~owners:0;
+
+  (* --- Initialize the transmitter first --- *)
+
+  restart ~core:tx_core bench;
+
+  [%test_result: int]
+    (poll_halted ~core:tx_core bench)
+    ~expect:0x0101;
+
+  [%test_result: int]
+    (read_uo_pin bench 0)
+    ~expect:1;
+
+  (* The receiver starts after the TX line is idle-high. *)
+
+  restart ~core:rx_core bench;
+
+  [%test_result: int]
+    (read_status ~core:rx_core bench)
+    ~expect:0x0000;
+
+  let last_flag =
+    ref (read_uart_rx_flag ~core:rx_core bench)
+  in
+
+  [%test_result: int]
+    !last_flag
+    ~expect:0;
+
+  (* --- Transmit and receive one byte --- *)
+
+  let send_byte byte =
+
+    (* TX is halted while waiting for host data. *)
+
+    stop ~core:tx_core bench;
+
+    write_state ~core:tx_core bench
+      ~sel:State_selector.x
+      ~data:byte;
+
+    resume ~core:tx_core bench;
+
+    (* The transmitter must complete its frame and
+       return to HALT. *)
+
+    [%test_result: int]
+      (poll_halted ~core:tx_core bench)
+      ~expect:0x0101;
+
+    (* The receiver should have published a new byte. *)
+
+    let flag =
+      read_uart_rx_flag ~core:rx_core bench
+    in
+
+    [%test_result: int]
+      flag
+      ~expect:(!last_flag lxor 0x02);
+
+    let received =
+      read_state ~core:rx_core bench
+        ~sel:State_selector.y
+    in
+
+    if received <> byte
+    then
+      raise_s
+        [%message
+          "UART loopback byte mismatch"
+          (byte : Int.Hex.t)
+          (received : Int.Hex.t)];
+
+    last_flag := flag;
+
+    (* RX must remain running, waiting for the next frame. *)
+
+    [%test_result: int]
+      (read_status ~core:rx_core bench)
+      ~expect:0x0000;
+
+    [%test_result: int]
+      (read_uo_pin bench 0)
+      ~expect:1;
+
+    (* The architectural notification flag must not
+       interfere with physical host MISO. *)
+
+    [%test_result: int]
+      (read_miso bench)
+      ~expect:0
+  in
+
+  (* Include a repeated byte to ensure the notification
+     represents a new reception, not a change of value. *)
+
+  List.iter
+    [ 0x55
+    ; 0xB2
+    ; 0xB2
+    ; 0x00
+    ; 0xFF
+    ]
+    ~f:send_byte;
+
+  (* Neither program was reloaded between transmissions. *)
+
+  stop ~core:tx_core bench;
+  stop ~core:rx_core bench;
+
+  verify_program ~core:tx_core bench tx_program;
+  verify_program ~core:rx_core bench rx_program
+;;
+
+(* ========================================================= *)
+(* Continuous UART reception through host polling            *)
+(* ========================================================= *)
+
+let%test_unit "top: UART RX receives gap-free stream during SPI polling" =
+  let base_bench = create_bench ~num_cores:2 () in
+
+  let core = 1 in
+  let clock_hz = 40_000_000 in
+  let baud = 115_200 in
+  let bit = 347 in
+
+  let bytes =
+    [ 0x55
+    ; 0xB2
+    ; 0x00
+    ; 0xFF
+    ; 0x80
+    ; 0x01
+    ]
+  in
+
+  (* --- Load the receiver while holding RX idle-high --- *)
+
+  let idle_bench =
+    with_ui0 base_bench (fun () -> 1)
+  in
+
+  let program =
+    Uart.rx
+      ~clock_hz
+      ~baud
+      ~pin:0
+    |> Asm.assemble
+    |> Or_error.ok_exn
+  in
+
+  load_program ~core idle_bench program;
+  verify_program ~core idle_bench program;
+
+  restart ~core idle_bench;
+
+  [%test_result: int]
+    (read_status ~core idle_bench)
+    ~expect:0x0000;
+
+  let last_flag =
+    ref (read_uart_rx_flag ~core idle_bench)
+  in
+
+  [%test_result: int]
+    !last_flag
+    ~expect:0;
+
+  (* --- Generate an independent UART input waveform --- *)
+
+  let frames =
+    Array.of_list bytes
+  in
+
+  let idle_cycles = 2 * bit in
+  let frame_cycles = 10 * bit in
+
+  let stream_cycles =
+    Array.length frames * frame_cycles
+  in
+
+  let cycle = ref 0 in
+
+  (* Called exactly once per simulated core clock.
+
+     No additional gap is inserted between consecutive
+     UART frames. *)
+
+  let level () =
+    let current_cycle = !cycle in
+
+    Int.incr cycle;
+
+    if current_cycle < idle_cycles
+       || current_cycle >= idle_cycles + stream_cycles
+    then
+      1
+
+    else
+      let offset =
+        current_cycle - idle_cycles
+      in
+
+      let frame_index =
+        offset / frame_cycles
+      in
+
+      let bit_index =
+        (offset mod frame_cycles) / bit
+      in
+
+      match bit_index with
+      | 0 ->
+        (* Start bit. *)
+        0
+
+      | 9 ->
+        (* Stop bit. *)
+        1
+
+      | index ->
+        (* Eight data bits, LSB first. *)
+        (frames.(frame_index) lsr (index - 1)) land 1
+  in
+
+  (* Use the original bench here, not idle_bench.
+
+     Nesting the wrappers would cause the inner
+     idle-high driver to override the stream. *)
+
+  let stream_bench =
+    with_ui0 base_bench level
+  in
+
+  let received = ref [] in
+
+  (* --- Poll while the UART stream runs --- *)
+
+  let poll_until =
+    idle_cycles + stream_cycles + frame_cycles
+  in
+
+  while !cycle < poll_until do
+
+    let flag =
+      read_uart_rx_flag ~core stream_bench
+    in
+
+    if flag <> !last_flag
+    then (
+
+      (* New byte notification observed through SPI. *)
+
+      let byte =
+        read_state ~core stream_bench
+          ~sel:State_selector.y
+      in
+
+      received :=
+        byte :: !received;
+
+      last_flag := flag
+
+    )
+
+  done;
+
+  (* --- Verify no bytes were lost or reordered --- *)
+
+  [%test_result: int list]
+    (List.rev !received)
+    ~expect:bytes;
+
+  (* RX remains running, waiting for the next start bit. *)
+
+  [%test_result: int]
+    (read_status ~core stream_bench)
+    ~expect:0x0000;
+
+  (* Physical MISO must be low when SPI is deselected. *)
+
+  [%test_result: int]
+    (read_miso stream_bench)
+    ~expect:0;
+
+  (* Core 0 was never started. *)
+
+  [%test_result: int]
+    (read_status ~core:0 stream_bench)
     ~expect:0x0004
 ;;

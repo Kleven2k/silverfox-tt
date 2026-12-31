@@ -215,3 +215,176 @@ let tx ~clock_hz ~baud ~pin =
       jmp "next"
     ]
 ;;
+
+(* ========================================================= *)
+(* UART RX configuration                                     *)
+(* ========================================================= *)
+
+(* RX must leave enough time after sampling the stop bit
+   to publish the received byte and return to WAIT FALLING
+   before the next frame begins. *)
+
+let min_rx_bit_cycles = 16
+
+(* RX uses the UI input bank.
+
+   UI[4:6] are reserved for the SPI host interface. *)
+
+let validate_rx_pin pin =
+  if pin < 0 || pin >= Isa.Arch.data_width
+  then 
+    invalid_arg
+      (sprintf "UART RX: invalid input pin %d" pin);
+
+  if pin >= 4 && pin <= 6
+  then 
+    invalid_arg
+      "UART RX: UI[4:6] are reserved for the host interface"
+;;
+
+let validate_rx_bit_cycles bit =
+  validate_bit_cycles bit;
+
+  if bit < min_rx_bit_cycles
+  then
+    invalid_arg
+      (sprintf
+        "UART RX: bit period %d below minimum %d"
+        bit
+        min_rx_bit_cycles)
+;;
+
+(* ========================================================= *)
+(* Continuous UART receiver                                  *)
+(* ========================================================= *)
+
+(* Receive 8N1 UART frames continuously.
+
+   X accumulates incoming data bits.
+   C counts the eight data bits.
+   Y holds the most recently received valid byte.
+   
+   UO_OUT[1] toggles whenever a valid byte is published.
+   The corresponding physical output belongs to host MISO,
+   so the architectural bit can serve as a notification flag.
+   
+   Publication order:
+     1. Copy X to Y.
+     2. Toggle the notification flag.
+     
+   Invalid start and stop bits are discarded.
+   
+   This is a single-byte mailbox, not a FIFO. The host
+   must read received data before it is overwritten. *)
+
+let rx_frame ~bit ~pin =
+  validate_rx_pin pin;
+  validate_rx_bit_cycles bit;
+
+  let half = bit / 2 in
+  let bank = Isa.Input_bank.Ui in
+
+  let open Asm in
+
+  [ (* --- Wait for a new start bit --- *)
+  
+    label "idle"
+
+  ; wait_for
+      Isa.Wait.Condition.Falling
+      bank
+      pin
+
+    (* --- Validate the start bit --- *)
+
+  ; label "start"
+
+  ; delay (half - 1)
+
+    (* A high input here means the start bit was invalid. *)
+
+  ; jmp_if_pin High bank pin "idle"
+
+    (* --- Initialize the data-bit counter --- *)
+
+  ; label "confirmed"
+
+  ; set_reg Isa.Register.C 8
+  ; delay (bit - 2)
+
+    (* --- Sample eight data bits --- *)
+
+  ; label "bit"
+
+  ; in_bit
+      pin
+      bank
+      Isa.Shift_register.X
+      Isa.Shift_order.Lsb_first
+
+  ; delay (bit - 2)
+  ; jmp_c_nz_dec "bit"
+
+    (* --- Validate the stop bit --- *)
+
+  ; label "stop"
+
+    (* A low stop bit indicates a framing error.
+       Discard the byte and wait for another start bit. *)
+
+  ; jmp_if_pin Low bank pin "idle"
+
+    (* --- Publish the received byte --- *)
+
+  ; label "publish"
+
+  ; mov
+      Isa.Mov.Destination.Y
+      Isa.Mov.Source.X
+
+  ; set_gpio
+      Isa.Gpio_register.Uo_out
+      Isa.Gpio_operation.Toggle_bits
+      0x02
+
+  ; jmp "idle"
+
+  ; label "publish_end"
+
+    (* --- Static timing contracts --- *)
+
+  ; budget
+      ~name:"UART RX start validation"
+      ~from:"start"
+      ~to_:"confirmed"
+      ~cycles:half
+
+  ; budget
+      ~name:"UART RX first sample"
+      ~from:"confirmed"
+      ~to_:"bit"
+      ~cycles:(bit - 1)
+
+  ; budget
+      ~name:"UART RX data bit"
+      ~from:"bit"
+      ~to_:"stop"
+      ~cycles:bit
+
+  ; budget
+      ~name:"UART RX publication"
+      ~from:"publish"
+      ~to_:"publish_end"
+      ~cycles:3
+  ]
+;;
+
+(* ========================================================= *)
+(* Host-configured UART receiver                             *)
+(* ========================================================= *)
+
+let rx ~clock_hz ~baud ~pin =
+  let bit = bit_cycles ~clock_hz ~baud in
+
+  rx_frame ~bit ~pin
+;;

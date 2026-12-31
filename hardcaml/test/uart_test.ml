@@ -302,3 +302,456 @@ let%test_unit "uart: cycle-accurate 8N1 frames" =
         ~f:(fun byte ->
           check_frame_exn ~bit ~pin ~byte)))
 ;;
+
+(* ========================================================= *)
+(* UART RX verification                                      *)
+(* ========================================================= *)
+
+(* Generate consecutive UART frames without additional
+   idle cycles between the stop bit and next start bit.
+
+   Inputs are already synchronized, matching both the
+   reference model and the architectural CPU interface. *)
+
+let make_rx_stream ~sender_bit ~pin bytes =
+  let frames =
+    List.map bytes ~f:expected_frame_bits
+    |> Array.of_list
+  in
+
+  let idle_cycles = 2 * sender_bit in
+  let frame_cycles = 10 * sender_bit in
+
+  let stream_cycles =
+    Array.length frames * frame_cycles
+  in
+
+  let cycles =
+    idle_cycles + stream_cycles + idle_cycles
+  in
+
+  let inputs cycle =
+
+    let level =
+
+      if cycle < idle_cycles
+         || cycle >= idle_cycles + stream_cycles
+      then
+        1
+
+      else
+        let offset =
+          cycle - idle_cycles
+        in
+
+        let frame_index =
+          offset / frame_cycles
+        in
+
+        let bit_index =
+          (offset mod frame_cycles) / sender_bit
+        in
+
+        frames.(frame_index).(bit_index)
+    in
+
+    { Model.Inputs.ui_in = level lsl pin
+    ; uio_in = 0
+    }
+  in
+
+  cycles, inputs
+;;
+
+let check_rx_exn ~bit ~pin ~cycles ~inputs ~expected =
+  let program =
+    Uart.rx_frame ~bit ~pin
+    |> Asm.assemble_exn
+  in
+
+  (* --- Run the reference model --- *)
+
+  let trace =
+    Model.run
+      Model.State.reset
+      ~program
+      ~cycles
+      ~inputs
+    |> Array.of_list
+  in
+
+  let received = ref [] in
+
+  (* A toggle of UO_OUT[1] means Y contains a newly
+     published byte. *)
+
+  for cycle = 1 to Array.length trace - 1 do
+
+    let previous : Model.State.t =
+      trace.(cycle - 1)
+    in
+
+    let current : Model.State.t =
+      trace.(cycle)
+    in
+
+    (* RX must never halt. *)
+
+    if Option.is_some current.halt_reason
+    then
+      raise_s
+        [%message
+          "UART receiver halted unexpectedly"
+          (cycle : int)
+          (current : Model.State.t)];
+
+    (* No other UO_OUT bits may be modified. *)
+
+    [%test_result: int]
+      (current.uo_out land 0xFD)
+      ~expect:0;
+
+    let previous_flag =
+      previous.uo_out land 0x02
+    in
+
+    let current_flag =
+      current.uo_out land 0x02
+    in
+
+    if previous_flag <> current_flag
+    then
+      received := current.y :: !received
+
+  done;
+
+  (* Publication must contain the correct bytes in order,
+     with no missing or unexpected notifications. *)
+
+  [%test_result: int list]
+    (List.rev !received)
+    ~expect:expected;
+
+  (* --- Verify RTL against the reference model --- *)
+
+  (* Y must retain the last successfully published byte. *)
+
+  let final : Model.State.t =
+    trace.(Array.length trace - 1)
+  in
+
+  let expected_y =
+    List.last expected
+    |> Option.value ~default:0
+  in
+
+  [%test_result: int]
+    final.y
+    ~expect:expected_y;
+
+  Lockstep.run_exn
+    ~cycles
+    ~inputs
+    program
+;;
+
+let%test_unit "uart RX: consecutive frames without gaps" =
+  let bytes =
+    [ 0x55
+    ; 0xB2
+    ; 0x00
+    ; 0xFF
+    ; 0x80
+    ; 0x01
+    ]
+  in
+
+  List.iter [ 16; 17; 347 ] ~f:(fun bit ->
+
+    List.iter [ 0; 7 ] ~f:(fun pin ->
+
+      let cycles, inputs =
+        make_rx_stream
+          ~sender_bit:bit
+          ~pin
+          bytes
+      in
+
+      check_rx_exn
+        ~bit
+        ~pin
+        ~cycles
+        ~inputs
+        ~expected:bytes))
+;;
+
+let%test_unit "uart RX: tolerates baud-rate mismatch" =
+  let bit = 347 in
+  let pin = 0 in
+
+  let bytes =
+    [ 0x55
+    ; 0xB2
+    ; 0x00
+    ; 0xFF
+    ; 0x80
+    ; 0x01
+    ]
+  in
+
+  List.iter [ 337; 357 ] ~f:(fun sender_bit ->
+
+    let cycles, inputs =
+      make_rx_stream ~sender_bit ~pin bytes
+    in
+
+    check_rx_exn
+      ~bit
+      ~pin
+      ~cycles
+      ~inputs
+      ~expected:bytes)
+;;
+
+(* Construct a UART frame as a list of
+   (signal level, duration in cycles) segments.
+
+   The stop bit can deliberately be made invalid. *)
+
+let rx_frame_segments ?(stop_level = 1) ~bit byte =
+  expected_frame_bits byte
+  |> Array.to_list
+  |> List.mapi ~f:(fun index level ->
+    let level =
+      if index = 9
+      then stop_level
+      else level
+    in
+
+    level, bit)
+;;
+
+(* Convert arbitrary signal segments into a cycle-indexed
+   architectural input trace. *)
+
+let make_rx_segment_inputs ~pin segments =
+  let trace =
+    List.concat_map segments ~f:(fun (level, duration) ->
+      List.init duration ~f:(fun _ -> level))
+    |> Array.of_list
+  in
+
+  let cycles =
+    Array.length trace
+  in
+
+  let inputs cycle =
+    { Model.Inputs.ui_in = trace.(cycle) lsl pin
+    ; uio_in = 0
+    }
+  in
+
+  cycles, inputs
+;;
+
+let check_rx_segments_exn ~bit ~pin ~segments ~expected =
+  let cycles, inputs =
+    make_rx_segment_inputs ~pin segments
+  in
+
+  check_rx_exn
+    ~bit
+    ~pin
+    ~cycles
+    ~inputs
+    ~expected
+;;
+
+let%test_unit "uart RX: rejects false start bits" =
+  let bit = 347 in
+  let pin = 0 in
+
+  let segments =
+    [ (1, 2 * bit)
+
+      (* Shorter than half a bit period. *)
+
+    ; (0, 50)
+
+      (* Allow enough idle time to expose a receiver
+         that incorrectly accepted the glitch. *)
+
+    ; (1, 12 * bit)
+    ]
+
+    @ rx_frame_segments ~bit 0xB2
+
+    @ [ (1, 2 * bit) ]
+  in
+
+  check_rx_segments_exn
+    ~bit
+    ~pin
+    ~segments
+    ~expected:[ 0xB2 ]
+;;
+
+let%test_unit "uart RX: rejects bad stop bit and recovers" =
+  let bit = 347 in
+  let pin = 0 in
+
+  let segments =
+    [ (1, 2 * bit) ]
+
+    (* Valid frame. *)
+
+    @ rx_frame_segments ~bit 0x55
+
+    (* Invalid frame: stop bit is low. *)
+
+    @ rx_frame_segments
+        ~stop_level:0
+        ~bit
+        0xB2
+
+    (* Restore idle-high before the next frame. *)
+
+    @ [ (1, 2 * bit) ]
+
+    (* Another valid frame. *)
+
+    @ rx_frame_segments ~bit 0x01
+
+    @ [ (1, 2 * bit) ]
+  in
+
+  check_rx_segments_exn
+    ~bit
+    ~pin
+    ~segments
+    ~expected:[ 0x55; 0x01 ]
+;;
+
+let%test_unit "uart RX: recovers from line break" =
+  let bit = 347 in
+  let pin = 0 in
+
+  let segments =
+    [ (1, 2 * bit)
+
+      (* Hold the line low for longer than one frame. *)
+
+    ; (0, 12 * bit)
+
+      (* Return to idle-high.
+
+         The extended idle interval also exposes a
+         receiver that incorrectly re-arms on LOW
+         instead of waiting for a falling edge. *)
+
+    ; (1, 12 * bit)
+    ]
+
+    @ rx_frame_segments ~bit 0x80
+
+    @ [ (1, 2 * bit) ]
+  in
+
+  check_rx_segments_exn
+    ~bit
+    ~pin
+    ~segments
+    ~expected:[ 0x80 ]
+;;
+
+let%test_unit "uart RX: invalid frame preserves last valid byte" =
+  let bit = 347 in
+  let pin = 0 in
+
+  let segments =
+    [ (1, 2 * bit) ]
+
+    @ rx_frame_segments ~bit 0x55
+
+    @ rx_frame_segments
+        ~stop_level:0
+        ~bit
+        0xB2
+
+    @ [ (1, 2 * bit) ]
+  in
+
+  check_rx_segments_exn
+    ~bit
+    ~pin
+    ~segments
+    ~expected:[ 0x55 ]
+;;
+
+(* ========================================================= *)
+(* UART RX configuration tests                               *)
+(* ========================================================= *)
+
+let%test_unit "uart RX: invalid input pins are rejected" =
+  List.iter [ -1; 8; 9 ] ~f:(fun pin ->
+
+    expect_invalid_argument
+      ~contains:"invalid input pin"
+      (fun () ->
+        Uart.rx_frame ~bit:347 ~pin));
+
+  List.iter [ 4; 5; 6 ] ~f:(fun pin ->
+
+    expect_invalid_argument
+      ~contains:"reserved for the host interface"
+      (fun () ->
+        Uart.rx_frame ~bit:347 ~pin))
+;;
+
+let%test_unit "uart RX: unsupported bit periods are rejected" =
+  expect_invalid_argument
+    ~contains:"below minimum"
+    (fun () ->
+      Uart.rx_frame ~bit:15 ~pin:0);
+
+  expect_invalid_argument
+    ~contains:"below minimum"
+    (fun () ->
+      Uart.rx ~clock_hz:15 ~baud:1 ~pin:0);
+
+  expect_invalid_argument
+    ~contains:"outside supported range"
+    (fun () ->
+      Uart.rx_frame ~bit:8194 ~pin:0)
+;;
+
+let%test_unit "uart RX: every available input pin is supported" =
+  List.iter [ 0; 1; 2; 3; 7 ] ~f:(fun pin ->
+
+    let instructions =
+      Uart.rx
+        ~clock_hz:40_000_000
+        ~baud:115_200
+        ~pin
+      |> Asm.assemble
+      |> Or_error.ok_exn
+    in
+
+    [%test_result: int]
+      (List.length instructions)
+      ~expect:12)
+;;
+
+let%test_unit "uart RX: supported bit period boundaries" =
+  List.iter [ 16; 8193 ] ~f:(fun bit ->
+
+    let instructions =
+      Uart.rx_frame ~bit ~pin:0
+      |> Asm.assemble
+      |> Or_error.ok_exn
+    in
+
+    [%test_result: int]
+      (List.length instructions)
+      ~expect:12)
+;;
