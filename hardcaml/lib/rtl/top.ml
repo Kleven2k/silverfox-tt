@@ -23,10 +23,10 @@ module O = struct
 end
 
 let create 
-  (* The number of cores built into project.v. Four fit the area, but the
-     four-core harden exceeds GitHub's six-hour limit, so the generated
-     chip uses two for now. The Hardcaml tests build all four. Must match
-     NUM_CORES in test/test.py. *)
+  (* The number of cores built into project.v. Four cores fit the cell area
+     (55 %) but cannot be routed: they need 123 % of the Metal3 wiring on
+     the whole 8x4 tile. The generated chip uses two for now; the Hardcaml
+     tests build all four. Must match NUM_CORES in test/test.py. *)
   ?(num_cores = 2)
   scope 
   (i : _ I.t) 
