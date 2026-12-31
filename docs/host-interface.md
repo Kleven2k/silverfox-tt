@@ -6,7 +6,7 @@
 **SPI mode:** Mode 0 (`CPOL=0`, `CPHA=0`)  
 **System clock:** 40 MHz (the demo board's 120 MHz divided by 3)  
 **Maximum SCLK:** f_clk / 16 (2.5 MHz at 40 MHz)  
-**Cores:** up to 4 independent Silverfox cores (the `num_cores` build parameter, 4 by default)  
+**Cores:** up to 4 independent Silverfox cores (the `num_cores` build parameter; the current chip has 2)  
 **Program memory:** 64 × 16-bit instructions per core
 
 ---
@@ -143,8 +143,8 @@ tri-state bus connection. Connect it to a dedicated host input.
 
 ### 3.4 The address byte and the core field
 
-The chip contains `num_cores` independent cores (4 by default). Every
-command except the pin-ownership commands (section 9.3) is addressed to
+The chip contains `num_cores` independent cores: 1 to 4, and 2 in the
+current chip (see decisions.md, 30-12-2026). Every command except the pin-ownership commands (section 9.3) is addressed to
 one core, chosen by the top two bits of the address byte:
 
 | Command | `address[7:6]` | `address[5:0]` |

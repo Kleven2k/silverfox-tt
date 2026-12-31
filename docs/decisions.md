@@ -650,6 +650,8 @@ run to find the tool update, and recommended the fallback; I made the
 config change, and Claude updated host-interface.md and wrote this entry.
 
 ## 28-12-2026 - Four cores, to use the 8x4 area
+(Superseded on 30-12-2026: four cores could not be routed; the chip has two.)
+
 The complete single-core chip passed GDS, precheck and the gate-level tests
 at 40 MHz (+5.7 ns slack in the slow corner) and was merged to main as
 v0.3-chip-complete. It uses only about 12 % of the 8x4 area: one core with
@@ -686,3 +688,49 @@ falls back to v0.3-chip-complete, or to fewer cores via num_cores.
 AI use: Claude proposed multi-core as the way to use the area, the core
 field in the address byte, the ownership scheme and the stop point, and
 wrote the spec changes and this entry; I decided to go ahead with it.
+
+## 30-12-2026 - Two cores: four fit the area but not the wiring
+The four-core build (28-12) was cancelled by GitHub's six-hour job limit.
+The log shows that more time would not have helped: detailed routing could
+not converge, because the design needs more Metal3 wiring than the whole
+8x4 tile has.
+
+| | 1 core | 2 cores | 4 cores |
+|---|---|---|---|
+| Cell area used | 13.8 % | 27.3 % | 55 % |
+| Metal2 / Metal3 / Metal4 used | 20 / 24 / 12 % | 51 / 54 / 30 % | 93 / 123 / 58 % |
+| Routing errors, first pass | 8,208 | 21,292 | 214,635 |
+| Routing errors, last pass | 0 | 0 | 189,562 (cancelled) |
+| Setup slack, slow corner | +5.7 ns | +4.8 ns | - |
+| Hold slack, worst corner | +0.12 ns | +0.08 ns | - |
+
+Decision: build two cores. That version passed GDS, DRC, LVS, precheck and
+all six gate-level tests at 40 MHz. num_cores is now 2 by default. The host
+protocol, the controller and the Hardcaml tests still support four, so the
+claim is "designed and simulated for up to four cores, built with two".
+
+What was wrong on 28-12: the estimate only looked at cell area and called
+about 50 % safe. This design runs out of wires first. About 86 % of the
+two-core chip's flip-flops are program memory, and every bit needs wiring
+for write, reset and read. By interpolation three cores would need roughly
+87 % of Metal3, which is too close to try with this memory.
+
+Known weakness of the two-core build: in the slow corner 338 pins switch
+more slowly than the library limit (37 with one core), and about 78 outputs
+drive more load than theirs (none with one core). It does not fail the flow,
+but timing is less accurate outside those limits, so the clock stays at
+40 MHz.
+
+Lesson: judge a build by the global-routing congestion report, not by
+utilisation. It comes about 20 minutes into the run, so a design that cannot
+be routed can be stopped then instead of after six hours.
+
+Next: replace the flip-flop memory with the PDK's 64x16 SRAM block
+(RM_IHPSG13_1P_64x16_c2), on a separate branch, and try four cores again.
+The two-core version stays as the fallback.
+
+AI use: Claude recommended four cores from the area estimate, first blamed
+the wrong steps for the timeout, and then found the routing problem in the
+raw log. It also compared the runs, changed num_cores and the cocotb tests to
+two cores at my request, and wrote this entry. I ran the builds, supplied the
+logs and chose SRAM as the next step.
