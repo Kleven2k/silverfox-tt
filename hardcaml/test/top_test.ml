@@ -2026,3 +2026,245 @@ let%test_unit "top: UART RX receives gap-free stream during SPI polling" =
     (read_status ~core:0 stream_bench)
     ~expect:0x0004
 ;;
+
+(* ========================================================= *)
+(* SPI master reading a simulated flash chip                 *)
+(* ========================================================= *)
+
+(* A minimal SPI flash, mode 0, MSB first. It answers command
+   0x9F (read ID) with EF 40 18.
+
+   Returns the MISO level for [with_ui0]. MISO changes
+   [answer_clocks] system clocks after SCLK falls. *)
+
+let simulated_flash bench ~(pins : Spi_master.pins) ~answer_clocks =
+  let id = 0xEF4018 in
+
+  let previous_sclk = ref 0 in
+
+  let bits = ref 0 in
+  let shift = ref 0 in
+  let command = ref 0 in
+  let miso = ref 0 in
+
+  let pipeline =
+    Array.create ~len:(answer_clocks + 1) 0
+  in
+
+  fun () ->
+
+    let sclk = read_uo_pin bench pins.sclk in
+
+    if read_uo_pin bench pins.cs = 1
+    then (
+
+      (* Deselected: forget the transaction. *)
+
+      bits := 0;
+      shift := 0;
+      command := 0;
+      miso := 0
+
+    ) else if !previous_sclk = 0 && sclk = 1
+    then (
+
+      (* Rising edge: sample MOSI. *)
+
+      shift :=
+        (!shift lsl 1) lor read_uo_pin bench pins.mosi;
+
+      Int.incr bits;
+
+      if !bits = 8
+      then command := !shift
+
+    ) else if !previous_sclk = 1 && sclk = 0
+    then
+
+      (* Falling edge: present the next ID bit. *)
+
+      miso :=
+        if !command = 0x9F && !bits < 32
+        then (id lsr (31 - !bits)) land 1
+        else 0;
+
+    previous_sclk := sclk;
+
+    (* Simulate the external peripheral's response delay. *)
+
+    for index = answer_clocks downto 1 do
+      pipeline.(index) <- pipeline.(index - 1)
+    done;
+
+    pipeline.(0) <- !miso;
+
+    pipeline.(answer_clocks)
+;;
+
+(* ========================================================= *)
+(* SPI flash integration test helper                         *)
+(* ========================================================= *)
+
+let check_spi_flash_exn ~answer_clocks =
+  let pins : Spi_master.pins =
+    { cs = 3
+    ; sclk = 0
+    ; mosi = 2
+    ; miso = 0
+    }
+  in
+
+  let base_bench =
+    create_bench ~num_cores:2 ()
+  in
+
+  (* Connect the simulated flash peripheral to UI[0].
+
+     The peripheral advances on every system clock,
+     including clocks consumed by SPI host commands. *)
+
+  let bench =
+    with_ui0 base_bench
+      (simulated_flash base_bench ~pins ~answer_clocks)
+  in
+
+  (* --- Generate the production SPI master program --- *)
+
+  let program =
+    Spi_master.master
+      ~clock_hz:40_000_000
+      ~sclk_hz:5_000_000
+      ~pins
+    |> Asm.assemble
+    |> Or_error.ok_exn
+  in
+
+  (* --- Load and verify program memory --- *)
+
+  load_program bench program;
+  verify_program bench program;
+
+  restart bench;
+
+  (* --- Exchange a single SPI byte --- *)
+
+  let exchange byte =
+
+    (* Wait until the previous transfer has completed. *)
+
+    ignore (poll_halted bench : int);
+
+    (* Supply the next byte through register X. *)
+
+    stop bench;
+
+    write_state bench
+      ~sel:State_selector.x
+      ~data:byte;
+
+    resume bench;
+
+    (* Wait until all eight bits have been exchanged. *)
+
+    ignore (poll_halted bench : int);
+
+    (* CS stays low between bytes. *)
+
+    [%test_result: int]
+      (read_uo_pin bench pins.cs)
+      ~expect:0;
+
+    (* Register Y contains the received byte. *)
+
+    read_state bench
+      ~sel:State_selector.y
+  in
+
+  (* --- End the SPI transaction --- *)
+
+  (* The host ends the transaction by raising CS.
+     Preserve the remaining GPIO output bits. *)
+
+  let deselect_flash () =
+    stop bench;
+
+    let gpio =
+      read_state bench ~sel:State_selector.uo_out
+    in
+
+    write_state bench
+      ~sel:State_selector.uo_out
+      ~data:(gpio lor (1 lsl pins.cs));
+
+    [%test_result: int]
+      (read_uo_pin bench pins.cs)
+      ~expect:1
+  in
+
+  (* --- Read the flash JEDEC identification --- *)
+
+  let read_id () =
+
+    (* Send the READ JEDEC ID command. *)
+
+    let command_reply =
+      exchange 0x9F
+    in
+
+    (* Send three dummy bytes to receive the ID. *)
+
+    let id =
+      List.init 3 ~f:(fun _ -> 0)
+      |> List.map ~f:exchange
+    in
+
+    [%test_result: int]
+      command_reply
+      ~expect:0;
+
+    [%test_result: int list]
+      id
+      ~expect:[ 0xEF; 0x40; 0x18 ];
+
+    deselect_flash ()
+  in
+
+  (* The second transaction only works if CS really
+     ended the first one.
+
+     The program must not require reloading between
+     transactions. *)
+
+  read_id ();
+  read_id ()
+;;
+
+(* ========================================================= *)
+(* Physical SPI master integration tests                     *)
+(* ========================================================= *)
+
+(* Basic functionality without an external response delay. *)
+
+let%test_unit "top: SPI master reads a flash chip ID" =
+  check_spi_flash_exn ~answer_clocks:0
+;;
+
+(* At 40 MHz, three clocks correspond to 75 ns.
+
+   This exercises the peripheral response latency and
+   the physical input synchronizers. *)
+
+let%test_unit "top: SPI master tolerates delayed MISO" =
+  check_spi_flash_exn ~answer_clocks:3
+;;
+
+(* At 40 MHz, four clocks correspond to 100 ns.
+
+   With SCLK = 5 MHz, this is an entire half-period.
+
+   This deliberately stresses late MISO sampling beyond
+   normal mode-0 setup-time expectations. *)
+
+let%test_unit "top: SPI master late MISO sampling stress test" =
+  check_spi_flash_exn ~answer_clocks:4
+;;
