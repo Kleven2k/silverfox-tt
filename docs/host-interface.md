@@ -6,7 +6,8 @@
 **SPI mode:** Mode 0 (`CPOL=0`, `CPHA=0`)  
 **System clock:** 40 MHz (the demo board's 120 MHz divided by 3)  
 **Maximum SCLK:** f_clk / 16 (2.5 MHz at 40 MHz)  
-**Program memory:** 64 × 16-bit instructions
+**Cores:** up to 4 independent Silverfox cores (the `num_cores` build parameter; the current chip has 2)  
+**Program memory:** 64 × 16-bit instructions per core
 
 ---
 
@@ -140,6 +141,22 @@ be sent as zero. A nonzero reserved field is rejected with result code
 `MISO` is a dedicated output, driven low when `CS_N` is high; it is not a
 tri-state bus connection. Connect it to a dedicated host input.
 
+### 3.4 The address byte and the core field
+
+The chip contains `num_cores` independent cores: 1 to 4, and 2 in the
+current chip (see decisions.md, 30-12-2026). Every command except the pin-ownership commands (section 9.3) is addressed to
+one core, chosen by the top two bits of the address byte:
+
+| Command | `address[7:6]` | `address[5:0]` |
+|---|---|---|
+| `WRITE_INSTR`, `READ_INSTR` | core | instruction address, 0-63 |
+| `READ_STATE`, `WRITE_STATE` | core | selector in `[2:0]` (0-5); `[5:3]` must be zero |
+| `STATUS`, `STOP`, `RESTART`, `RESUME` | core | must be zero |
+
+- A core number of `num_cores` or above is rejected with `0x02`.
+- Core 0 has `address[7:6] = 00`, so a host written for a single core
+  addresses core 0 with unchanged frames.
+
 ---
 
 ## 4. Response and result codes
@@ -161,6 +178,12 @@ Rules:
 - A rejected command has no side effects, and its response data is zero.
 - Checks are made in this order: command, then address, then reserved
   fields, then CPU state. The first failing check gives the result code.
+- "Invalid address" (`0x02`) covers a core number that does not exist,
+  a state selector above 5, and an ownership bank other than 0 or 1.
+- "Invalid reserved field" (`0x04`) covers `address[5:0]` for the
+  control commands, `address[5:3]` for the state commands, and the data
+  fields listed in section 12.
+- "CPU must be stopped" (`0x03`) refers to the addressed core.
 - An out-of-range address is never truncated into the valid range.
 
 ---
@@ -182,6 +205,12 @@ Normal instruction fetch/execution and DELAY progress are both paused while `pau
 `hold` is set by chip reset: after reset the CPU is stopped, and it does
 nothing until the host issues `RESTART`. `STATUS` therefore reports "held"
 straight after reset, before any program has been loaded.
+
+Each core has its own `hold`, program memory and architectural state.
+Every command in sections 5 to 8 applies only to the core selected by the
+core field (section 3.4); the other cores are not affected. After chip
+reset every core is held. Cores are started one at a time, so two cores
+started by consecutive `RESTART` frames begin at least one frame apart.
 
 ### 5.1 STOP
 
@@ -458,7 +487,10 @@ the CPU sees `ui_in & 0x8F`.
 
 The CPU therefore cannot use `WAIT`, `IN`, `MOV`, or `JMP If_pin` to inspect host-interface activity on these bits.
 
-### 9.2 Output ownership
+The masked inputs (`ui_in & 0x8F` and `uio_in`) go to every core, so
+several cores can watch the same pin.
+
+### 9.2 Output ownership: MISO
 
 The wrapper owns:
 
@@ -470,7 +502,34 @@ The physical `uo[1]` output is driven by the wrapper and not directly by the CPU
 
 Writes by Silverfox instructions to architectural `UO_OUT[1]` must not override the wrapper's physical output.
 
-Other unreserved output bits continue to reflect Silverfox architectural state normally.
+### 9.3 Output ownership between cores
+
+Every other output pin is driven by exactly one core, its **owner**. Each
+pin has a 2-bit owner field:
+
+- `uo[p]` is driven by `UO_OUT[p]` of the owning core (for `uo[1]` the
+  owner is ignored, see section 9.2);
+- `uio[p]` is driven by `PINS_OUT[p]` and `PINS_OE[p]` of the owning core,
+  so push-pull and open-drain both work per pin.
+
+A core that writes a pin it does not own changes only its own register,
+not the physical pin. `READ_STATE` returns the core's register, not the
+pin. After chip reset every pin is owned by core 0.
+
+The owners are written and read one bank at a time:
+
+| Command | Address | Data / response |
+|---|---|---|
+| `WRITE_OWNERS` (`0x30`) | 0 = `uo`, 1 = `uio` | 16 bits: bits `[2p+1:2p]` are the owner of pin `p` |
+| `READ_OWNERS` (`0x31`) | 0 = `uo`, 1 = `uio` | response: the same 16 bits |
+
+- An address other than 0 or 1 is rejected with `0x02`.
+- An owner field naming a core that does not exist (`num_cores` < 4) is
+  rejected with `0x04`, and nothing is written.
+- `READ_OWNERS` requires zero data.
+- Both commands are allowed at any time, also while cores are running:
+  ownership is a multiplexer in front of the pins. Moving a pin between
+  running protocols is the host's responsibility.
 
 ---
 
@@ -534,14 +593,18 @@ Silverfox edge detection operates on the synchronized CPU-side samples, not dire
 
 | Code | Command | Address / data | Response |
 |---|---|---|---|
-| `0x00` | `STATUS` | zero / zero | Status word |
-| `0x01` | `STOP` | zero / zero | Zero |
-| `0x02` | `RESTART` | zero / zero | Zero |
-| `0x03` | `RESUME` | zero / zero | Zero |
-| `0x10` | `WRITE_INSTR` | 0-63 / instruction word | Zero |
-| `0x11` | `READ_INSTR` | 0-63 / zero | Instruction word |
-| `0x20` | `READ_STATE` | selector / zero | Register value, zero-extended to 16 bits |
-| `0x21` | `WRITE_STATE` | selector / value in the low byte | Zero |
+| `0x00` | `STATUS` | core / zero | Status word of that core |
+| `0x01` | `STOP` | core / zero | Zero |
+| `0x02` | `RESTART` | core / zero | Zero |
+| `0x03` | `RESUME` | core / zero | Zero |
+| `0x10` | `WRITE_INSTR` | core, 0-63 / instruction word | Zero |
+| `0x11` | `READ_INSTR` | core, 0-63 / zero | Instruction word |
+| `0x20` | `READ_STATE` | core, selector / zero | Register value, zero-extended to 16 bits |
+| `0x21` | `WRITE_STATE` | core, selector / value in the low byte | Zero |
+| `0x30` | `WRITE_OWNERS` | bank / 8 owner fields | Zero |
+| `0x31` | `READ_OWNERS` | bank / zero | 8 owner fields |
+
+"core" is `address[7:6]` (section 3.4).
 
 The codes are the same as in the previous host-interface proposal; `STOP`
 takes the code of the previous `HALT` command, and the address range grows
@@ -572,6 +635,13 @@ The wrapper and CPU integration must verify at least the following:
 17. After a `HALT` instruction, `RESUME` continues at the instruction after the `HALT`.
 18. After an illegal-instruction trap, `RESUME` leaves the CPU halted on the illegal word.
 19. `WRITE_STATE` changes only the selected register, and is rejected with `0x03` while the CPU is not held, `0x02` for a selector above 5, and `0x04` for a nonzero high data byte.
+20. A command addressed to one core never changes another core's hold, program memory or state.
+21. A core number of `num_cores` or above is rejected with `0x02`, without side effects.
+22. After chip reset every core is held and every output pin is owned by core 0.
+23. Each output pin follows only its owner: writes by other cores do not reach the pin.
+24. `uio` ownership moves output value and output enable together.
+25. Two cores loaded with different programs run at the same time, each driving its own pins.
+26. `WRITE_OWNERS` with an owner field naming a missing core is rejected with `0x04` and writes nothing.
 
 ---
 
@@ -612,6 +682,9 @@ Possible future host-interface extensions include:
 - host-to-core mailbox;
 - core-to-host mailbox;
 - FIFO access, so a receiver does not lose bytes while the host is busy;
+- communication between cores (a shared register or FIFO), for protocol
+  bridges such as SPI-to-UART;
+- starting several cores on the same clock edge (a RESTART with a core mask);
 - trace/debug state;
 - execution stepping;
 - breakpoint support.
