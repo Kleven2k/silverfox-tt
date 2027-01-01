@@ -35,7 +35,7 @@ The design is written in [Hardcaml](https://github.com/janestreet/hardcaml) (OCa
 ### Limits
 
 - A program has at most 64 instructions, and there is no arithmetic beyond counting down.
-- There is no FIFO. A core halts while the host reads or writes a byte, so a receiver can miss data if the sender does not pause.
+- There is no FIFO. A program can hold one received byte while it receives the next, so the host must read each byte before the next one arrives. At 115200 baud that is about 87 us.
 - `ui[4]` to `ui[6]` and `uo[1]` belong to the host port. Programs read those inputs as 0 and cannot drive `uo[1]`.
 - The host interface specification allows up to four cores. This chip has two, so commands for core 2 or 3 return an error.
 

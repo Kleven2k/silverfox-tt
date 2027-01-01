@@ -41,8 +41,9 @@ targeting Tiny Tapeout's CMOS5L shuttle.
 | Part | Status |
 |---|---|
 | Two-core chip on 8x4 tiles | Passes GDS, precheck and the gate-level tests at 40 MHz |
-| UART transmitter | Done, tested through the SPI pins |
-| UART receiver, SPI, I2C | Planned |
+| UART, 8N1 | Done in both directions. In simulation the receiver takes a 115200 baud stream with no gaps between bytes |
+| SPI master, mode 0 | Done up to 5 MHz. In simulation it reads the ID of a flash chip |
+| I2C | Planned |
 | Four cores | Work in simulation, but the chip cannot be routed with four ([why](docs/decisions.md)) |
 
 ## Documentation
